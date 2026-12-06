@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 const APP_NAME: &str = "iCue Sync Connector";
-const APP_VERSION: &str = "1.2.5";
+const APP_VERSION: &str = "1.2.6";
 const PUBLISHER: &str = "Antonio Martorana";
 
 const TRAY_EXE_NAME: &str = "icue-sync-connector-tray.exe";

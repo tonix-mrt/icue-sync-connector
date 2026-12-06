@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 const GPU_DEADBAND_THRESHOLD: u8 = 1;
 const RAM_RAINBOW_SW_FPS: u32 = 50;
-const RAM_RAINBOW_DEG_PER_SEC: f32 = 90.0;
+const RAM_RAINBOW_DEG_PER_SEC: f32 = 120.0;
 
 #[link(name = "winmm")]
 extern "system" {
@@ -1571,8 +1571,8 @@ mod tests {
             15
         );
         assert!((rainbow_bar_phase_deg(0.0) - 0.0).abs() < 1e-3);
-        assert!((rainbow_bar_phase_deg(2.0) - 180.0).abs() < 1e-3);
-        assert!((rainbow_bar_phase_deg(4.0) - 0.0).abs() < 1e-3);
+        assert!((rainbow_bar_phase_deg(1.5) - 180.0).abs() < 1e-3);
+        assert!((rainbow_bar_phase_deg(3.0) - 0.0).abs() < 1e-3);
     }
 
     #[test]
