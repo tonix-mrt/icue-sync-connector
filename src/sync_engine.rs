@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const GPU_DEADBAND_THRESHOLD: u8 = 1;
+const RAM_HW_RESYNC_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetAction {
@@ -1057,7 +1058,7 @@ pub fn run_sync_worker(
                                 } else if settings.ram_sync_dimms
                                     && last_ram_hw_resync.map_or(true, |t| {
                                         tick_start.saturating_duration_since(t)
-                                            >= Duration::from_secs(5)
+                                            >= RAM_HW_RESYNC_INTERVAL
                                     })
                                 {
                                     let sync_tick = valid_ene_sync_tick(
@@ -1491,5 +1492,10 @@ mod tests {
         let spanned = map_ram_frame(&src, &dimms, MappingMode::Gradient, 100, false);
         assert_eq!(spanned.len(), 16);
         assert_ne!(spanned[..8], spanned[8..16]);
+    }
+
+    #[test]
+    fn ram_hw_resync_interval_is_60_seconds() {
+        assert_eq!(RAM_HW_RESYNC_INTERVAL, Duration::from_secs(60));
     }
 }
