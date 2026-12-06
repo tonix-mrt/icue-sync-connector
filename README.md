@@ -1,6 +1,6 @@
 # iCue Sync Connector
 
-**iCue Sync Connector** (v1.2.4) synchronisiert RGB-Beleuchtung live von **Corsair iCUE 5** (über das offizielle iCUE SDK v4 — inkl. Murals, Lighting Link und Profil-Effekten) auf:
+**iCue Sync Connector** (v1.2.5) synchronisiert RGB-Beleuchtung live von **Corsair iCUE 5** (über das offizielle iCUE SDK v4 — inkl. Murals, Lighting Link und Profil-Effekten) auf:
 
 - **G.SKILL Trident Z5 DDR5 RAM** (und kompatible ENE DRAM RGB-Module über `ENE_DRAM_RGB_AIO` / `AacHal_x64.dll` COM HAL)
 - **MSI GeForce RTX 40/50 GPUs** (über `nvapi64.dll` I2C direkt mit dem Onboard-ITE `IT8232`-Controller an Adresse `0x68` — **komplett ohne MSI Center / Mystic Light**)
