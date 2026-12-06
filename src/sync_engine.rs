@@ -39,6 +39,20 @@ pub fn decide_target_action(
     }
 }
 
+/// Returns true when RAM `RainbowBar` should run on the ENE onboard hardware Rainbow MCU
+/// instead of 15 FPS software SMBus frames.
+pub fn should_use_ram_hw_rainbow(
+    mode: MappingMode,
+    brightness: u8,
+    src_all_black: bool,
+    all_dimms_support_hw_rainbow: bool,
+) -> bool {
+    mode == MappingMode::RainbowBar
+        && brightness > 0
+        && !src_all_black
+        && all_dimms_support_hw_rainbow
+}
+
 /// Computes the minimum delay between IT8232 GPU I2C commits for a given Hz target.
 pub fn gpu_interval_from_fps(gpu_fps: u32) -> Duration {
     let clamped = gpu_fps.clamp(1, 30) as u64;
@@ -699,6 +713,18 @@ pub fn run_sync_worker(
             })
         })
         .collect();
+    let ram_rainbow_effects: Vec<Option<u32>> = ram_devices
+        .iter()
+        .map(|d| {
+            if effect_override.is_some() {
+                None
+            } else {
+                d.capability.as_ref().and_then(|c| c.pick_rainbow_effect_id())
+            }
+        })
+        .collect();
+    let ram_supports_hw_rainbow =
+        !ram_devices.is_empty() && ram_rainbow_effects.iter().all(Option::is_some);
 
     logging::log_info(&format!(
         "ENE DRAM HAL bereit: {} Gerät(e), {} LEDs gesamt.",
@@ -801,6 +827,7 @@ pub fn run_sync_worker(
         last_ram_frame = None;
         last_gpu_color = None;
         rainbow_detector.reset();
+        let mut ram_hw_rainbow_active = false;
         let mut active_hw_effect: Option<(GpuHardwareEffect, GpuEffectSpeed, u8, bool)> = None;
         let mut ram_rainbow_phase_deg: f32 = 0.0;
         let mut last_ram_tick = Instant::now();
@@ -820,6 +847,7 @@ pub fn run_sync_worker(
                 last_ram_frame = None;
                 last_gpu_color = None;
                 ram_is_off = false;
+                ram_hw_rainbow_active = false;
                 gpu_is_off = false;
                 rainbow_detector.reset();
                 active_hw_effect = None;
@@ -882,6 +910,7 @@ pub fn run_sync_worker(
 
             if ram_action == TargetAction::TurnOff {
                 apply_ram_off(&ram_devices, &ram_effects, &mut last_ram_frame, &mut ram_is_off);
+                ram_hw_rainbow_active = false;
             }
             if gpu_action == TargetAction::TurnOff {
                 apply_gpu_off(gpu_writer.as_ref(), &mut last_gpu_color, &mut gpu_is_off, false);
@@ -903,61 +932,117 @@ pub fn run_sync_worker(
                                 .as_secs_f32()
                                 .clamp(0.0, 0.25);
                             last_ram_tick = tick_start;
+                            let src_all_black = src_colors.iter().all(|&c| c == (0, 0, 0));
 
-                            let mapped = if settings.mode == MappingMode::RainbowBar {
-                                if settings.brightness == 0
-                                    || src_colors.iter().all(|&c| c == (0, 0, 0))
-                                {
-                                    vec![(0, 0, 0); total_ram_leds]
-                                } else {
-                                    let base_hue = if matches!(rainbow_state, RainbowState::Active { .. }) {
-                                        let (h, _, _) = src_colors
-                                            .first()
-                                            .map(|&(r, g, b)| rgb_to_hsv(r, g, b))
-                                            .unwrap_or((ram_rainbow_phase_deg, 1.0, 1.0));
-                                        ram_rainbow_phase_deg = h;
-                                        h
-                                    } else {
-                                        ram_rainbow_phase_deg =
-                                            (ram_rainbow_phase_deg + dt_secs * 90.0).rem_euclid(360.0);
-                                        ram_rainbow_phase_deg
-                                    };
-                                    let mut frame = Vec::with_capacity(total_ram_leds);
-                                    for dev in &ram_devices {
-                                        frame.extend(render_rainbow_bar(
-                                            dev.led_count(),
-                                            base_hue,
-                                            settings.brightness,
+                            if should_use_ram_hw_rainbow(
+                                settings.mode,
+                                settings.brightness,
+                                src_all_black,
+                                ram_supports_hw_rainbow,
+                            ) {
+                                if !ram_hw_rainbow_active {
+                                    let mut all_ok = true;
+                                    let mut first_eff_id = 0u32;
+                                    for (idx, (dev, hw_opt)) in ram_devices
+                                        .iter()
+                                        .zip(ram_rainbow_effects.iter())
+                                        .enumerate()
+                                    {
+                                        if let Some(hw_eff_id) = *hw_opt {
+                                            if idx == 0 {
+                                                first_eff_id = hw_eff_id;
+                                            }
+                                            if let Err(e) =
+                                                dev.set_hardware_rainbow(hw_eff_id, 0, 0)
+                                            {
+                                                logging::log_error(&format!(
+                                                    "RAM Hardware-Regenbogen-Fehler (DIMM {}): {e}",
+                                                    dev.index
+                                                ));
+                                                all_ok = false;
+                                            }
+                                        }
+                                    }
+                                    if all_ok {
+                                        for (dev, hw_opt) in
+                                            ram_devices.iter().zip(ram_rainbow_effects.iter())
+                                        {
+                                            if let Some(hw_eff_id) = *hw_opt {
+                                                if let Err(e) = dev.synchronize(hw_eff_id, 0) {
+                                                    logging::log_info(&format!(
+                                                        "Hinweis: RAM Synchronize (DIMM {}): {e}",
+                                                        dev.index
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        ram_hw_rainbow_active = true;
+                                        last_ram_frame = None;
+                                        ram_is_off = false;
+                                        logging::log_info(&format!(
+                                            "RAM Hardware-Regenbogen-Laufleiste aktiviert (Effect 0x{:02X}, {} DIMM(s) synchronisiert – flüssiger MCU-Modus)",
+                                            first_eff_id,
+                                            ram_devices.len()
                                         ));
                                     }
-                                    frame
                                 }
                             } else {
-                                map_colors(
-                                    &src_colors,
-                                    total_ram_leds,
-                                    settings.mode,
-                                    settings.brightness,
-                                )
-                            };
-
-                            if should_send(last_ram_frame.as_deref(), &mapped) {
-                                let mut offset = 0usize;
-                                for (dev, &eff_id) in ram_devices.iter().zip(ram_effects.iter()) {
-                                    let cnt = dev.led_count();
-                                    if let Err(e) =
-                                        dev.set_colors(eff_id, &mapped[offset..offset + cnt])
-                                    {
-                                        logging::log_error(&format!(
-                                            "RAM-Write-Fehler (DIMM {}): {e}",
-                                            dev.index
-                                        ));
+                                if ram_hw_rainbow_active {
+                                    ram_hw_rainbow_active = false;
+                                    last_ram_frame = None;
+                                    if settings.mode != MappingMode::RainbowBar {
+                                        logging::log_info(
+                                            "RAM wechselt zurück zu Live-Sync (Manual-Modus).",
+                                        );
                                     }
-                                    offset += cnt;
                                 }
-                                last_ram_frame = Some(mapped);
+
+                                let mapped = if settings.mode == MappingMode::RainbowBar {
+                                    if settings.brightness == 0 || src_all_black {
+                                        vec![(0, 0, 0); total_ram_leds]
+                                    } else {
+                                        ram_rainbow_phase_deg = (ram_rainbow_phase_deg
+                                            + dt_secs * 90.0)
+                                            .rem_euclid(360.0);
+                                        let mut frame = Vec::with_capacity(total_ram_leds);
+                                        for dev in &ram_devices {
+                                            frame.extend(render_rainbow_bar(
+                                                dev.led_count(),
+                                                ram_rainbow_phase_deg,
+                                                settings.brightness,
+                                            ));
+                                        }
+                                        frame
+                                    }
+                                } else {
+                                    map_colors(
+                                        &src_colors,
+                                        total_ram_leds,
+                                        settings.mode,
+                                        settings.brightness,
+                                    )
+                                };
+
+                                if should_send(last_ram_frame.as_deref(), &mapped) {
+                                    let mut offset = 0usize;
+                                    for (dev, &eff_id) in
+                                        ram_devices.iter().zip(ram_effects.iter())
+                                    {
+                                        let cnt = dev.led_count();
+                                        if let Err(e) =
+                                            dev.set_colors(eff_id, &mapped[offset..offset + cnt])
+                                        {
+                                            logging::log_error(&format!(
+                                                "RAM-Write-Fehler (DIMM {}): {e}",
+                                                dev.index
+                                            ));
+                                        }
+                                        offset += cnt;
+                                    }
+                                    last_ram_frame = Some(mapped);
+                                }
+                                ram_is_off = false;
                             }
-                            ram_is_off = false;
                         }
 
                         if gpu_action == TargetAction::Sync {
@@ -1251,5 +1336,39 @@ mod tests {
         det.observe(tb, (0, 0, 0));
         last_state = det.observe(tb + Duration::from_millis(100), (0, 0, 0));
         assert_eq!(last_state, RainbowState::Inactive);
+    }
+
+    #[test]
+    fn should_use_ram_hw_rainbow_handles_mode_black_and_capability() {
+        assert!(should_use_ram_hw_rainbow(
+            MappingMode::RainbowBar,
+            100,
+            false,
+            true
+        ));
+        assert!(!should_use_ram_hw_rainbow(
+            MappingMode::RainbowBar,
+            0,
+            false,
+            true
+        ));
+        assert!(!should_use_ram_hw_rainbow(
+            MappingMode::RainbowBar,
+            100,
+            true,
+            true
+        ));
+        assert!(!should_use_ram_hw_rainbow(
+            MappingMode::RainbowBar,
+            100,
+            false,
+            false
+        ));
+        assert!(!should_use_ram_hw_rainbow(
+            MappingMode::Gradient,
+            100,
+            false,
+            true
+        ));
     }
 }

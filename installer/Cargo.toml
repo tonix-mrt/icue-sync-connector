@@ -1,6 +1,6 @@
 [package]
 name = "icue-sync-connector-setup"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 description = "Standalone Windows x64 GUI Installer & Uninstaller for iCue Sync Connector"
 license = "MIT"

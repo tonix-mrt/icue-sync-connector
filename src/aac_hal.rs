@@ -152,6 +152,21 @@ impl DeviceCapability {
         }
         0
     }
+
+    /// Picks the native hardware Rainbow marquee/wave effect ID (e.g. ENE `Effect 0x05: Rainbow`).
+    pub fn pick_rainbow_effect_id(&self) -> Option<u32> {
+        let priority_names = ["rainbow", "msi_rainbowwave", "wave"];
+        for target in priority_names {
+            if let Some(e) = self
+                .supported_effects
+                .iter()
+                .find(|e| e.name.trim().eq_ignore_ascii_case(target))
+            {
+                return Some(e.id);
+            }
+        }
+        None
+    }
 }
 
 struct ComSessionInner {
@@ -335,6 +350,75 @@ impl AacLedDevice {
             ));
         }
         Ok(())
+    }
+
+    /// Sends an effect with explicit speed and direction via `IAacLedDevice::SetEffectOptSpeed`.
+    pub fn set_effect_opt_speed(
+        &self,
+        effect_id: u32,
+        rgb: &[(u8, u8, u8)],
+        speed: u32,
+        direction: u32,
+    ) -> Result<(), String> {
+        let packed: Vec<u32> = rgb
+            .iter()
+            .map(|&(r, g, b)| pack_colorref(r, g, b))
+            .collect();
+        let hr = unsafe {
+            ((*self.ptr.as_ptr())
+                .vtbl
+                .as_ref()
+                .unwrap()
+                .set_effect_opt_speed)(
+                self.ptr.as_ptr(),
+                effect_id,
+                packed.as_ptr(),
+                packed.len() as u32,
+                speed,
+                direction,
+            )
+        };
+        if hr < 0 {
+            return Err(format!(
+                "IAacLedDevice::SetEffectOptSpeed(effect_id=0x{:X}, count={}) failed: HRESULT 0x{:08X}",
+                effect_id,
+                packed.len(),
+                hr as u32
+            ));
+        }
+        Ok(())
+    }
+
+    /// Synchronizes an onboard effect across multiple DIMMs via `IAacLedDevice::Synchronize`.
+    pub fn synchronize(&self, effect_id: u32, tick_count: u64) -> Result<(), String> {
+        let hr = unsafe {
+            ((*self.ptr.as_ptr()).vtbl.as_ref().unwrap().synchronize)(
+                self.ptr.as_ptr(),
+                effect_id,
+                tick_count,
+            )
+        };
+        if hr < 0 {
+            return Err(format!(
+                "IAacLedDevice::Synchronize(effect_id=0x{:X}) failed: HRESULT 0x{:08X}",
+                effect_id, hr as u32
+            ));
+        }
+        Ok(())
+    }
+
+    /// Activates the onboard hardware Rainbow wave effect, falling back to `SetEffect` if needed.
+    pub fn set_hardware_rainbow(
+        &self,
+        effect_id: u32,
+        speed: u32,
+        direction: u32,
+    ) -> Result<(), String> {
+        let dummy = vec![(0u8, 0u8, 0u8); self.led_count()];
+        match self.set_effect_opt_speed(effect_id, &dummy, speed, direction) {
+            Ok(()) => Ok(()),
+            Err(_) => self.set_colors(effect_id, &dummy),
+        }
     }
 
     /// Sends RGB colors with explicit speed/direction/brightness if supported by the effect.
@@ -524,5 +608,30 @@ mod tests {
         assert_eq!(cap.supported_effects.len(), 4);
         assert!(cap.supported_effects[2].speed_supported);
         assert_eq!(cap.pick_direct_effect_id(), 0);
+        assert_eq!(cap.pick_rainbow_effect_id(), None);
+    }
+
+    #[test]
+    fn pick_rainbow_effect_id_finds_native_rainbow() {
+        let with_rainbow = r#"
+        <root><device><name>ENE_RGB_AURA_6_0</name><layout><led_count>8</led_count></layout>
+        <supported_effect>
+          <effect><name>Manual</name><id>0</id><synchronizable>0</synchronizable><customized_color>1</customized_color><speed_supported>0</speed_supported><direction_supported>0</direction_supported></effect>
+          <effect><name>Rainbow</name><id>5</id><synchronizable>1</synchronizable><customized_color>0</customized_color><speed_supported>1</speed_supported><direction_supported>1</direction_supported></effect>
+          <effect><name>Wave</name><id>11</id><synchronizable>1</synchronizable><customized_color>0</customized_color><speed_supported>1</speed_supported><direction_supported>0</direction_supported></effect>
+        </supported_effect></device></root>
+        "#;
+        let cap = parse_capability_xml(with_rainbow, 0);
+        assert_eq!(cap.pick_rainbow_effect_id(), Some(5));
+
+        let without_rainbow = r#"
+        <root><device><name>Basic</name><layout><led_count>8</led_count></layout>
+        <supported_effect>
+          <effect><name>Manual</name><id>0</id><synchronizable>0</synchronizable><customized_color>1</customized_color><speed_supported>0</speed_supported><direction_supported>0</direction_supported></effect>
+          <effect><name>Static</name><id>1</id><synchronizable>0</synchronizable><customized_color>1</customized_color><speed_supported>0</speed_supported><direction_supported>0</direction_supported></effect>
+        </supported_effect></device></root>
+        "#;
+        let cap_none = parse_capability_xml(without_rainbow, 0);
+        assert_eq!(cap_none.pick_rainbow_effect_id(), None);
     }
 }

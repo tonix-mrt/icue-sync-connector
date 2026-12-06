@@ -1,6 +1,6 @@
 [package]
 name = "icue-sync-connector"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 description = "iCue Sync Connector — Syncs Corsair iCUE 5 RGB lighting to G.SKILL Trident Z5 DDR5 RAM and MSI RTX 40/50 GPUs"
 license = "MIT"
