@@ -1,0 +1,890 @@
+use crate::config::{GpuSpeedSetting, GpuSyncMode};
+use crate::logging;
+use crate::mapper::MappingMode;
+use crate::sync_engine;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub struct SharedSyncState {
+    pub running: AtomicBool,
+    pub paused: AtomicBool,
+    pub force_refresh: AtomicBool,
+    pub device_switch_requested: AtomicBool,
+    pub save_gpu_off_requested: AtomicBool,
+    pub settings: Mutex<SyncRuntimeSettings>,
+    pub status_text: Mutex<String>,
+    pub active_device: Mutex<String>,
+    pub available_devices: Mutex<Vec<(String, usize)>>,
+    pub gpu_name: Mutex<Option<String>>,
+    pub config_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncRuntimeSettings {
+    pub device_filter: Option<String>,
+    pub mode: MappingMode,
+    pub brightness: u8,
+    pub fps: u32,
+    pub gpu_fps: u32,
+    pub gpu_mode: GpuSyncMode,
+    pub gpu_speed: GpuSpeedSetting,
+    pub sync_ram: bool,
+    pub sync_gpu: bool,
+    pub off_when_disabled: bool,
+}
+
+impl SharedSyncState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        device_filter: Option<String>,
+        mode: MappingMode,
+        brightness: u8,
+        fps: u32,
+        gpu_fps: u32,
+        gpu_mode: GpuSyncMode,
+        gpu_speed: GpuSpeedSetting,
+        sync_ram: bool,
+        sync_gpu: bool,
+        off_when_disabled: bool,
+        config_path: PathBuf,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            running: AtomicBool::new(true),
+            paused: AtomicBool::new(false),
+            force_refresh: AtomicBool::new(false),
+            device_switch_requested: AtomicBool::new(false),
+            save_gpu_off_requested: AtomicBool::new(false),
+            settings: Mutex::new(SyncRuntimeSettings {
+                device_filter,
+                mode,
+                brightness,
+                fps,
+                gpu_fps: gpu_fps.clamp(1, 30),
+                gpu_mode,
+                gpu_speed,
+                sync_ram,
+                sync_gpu,
+                off_when_disabled,
+            }),
+            status_text: Mutex::new("Initialisiere...".to_string()),
+            active_device: Mutex::new(String::new()),
+            available_devices: Mutex::new(Vec::new()),
+            gpu_name: Mutex::new(None),
+            config_path,
+        })
+    }
+
+    pub fn set_gpu_name(&self, name: Option<String>) {
+        if let Ok(mut g) = self.gpu_name.lock() {
+            *g = name;
+        }
+    }
+
+    pub fn set_status(&self, msg: impl Into<String>) {
+        if let Ok(mut s) = self.status_text.lock() {
+            *s = msg.into();
+        }
+    }
+
+    pub fn set_active_device(&self, name: impl Into<String>) {
+        if let Ok(mut s) = self.active_device.lock() {
+            *s = name.into();
+        }
+    }
+
+    pub fn set_available_devices(&self, devs: Vec<(String, usize)>) {
+        if let Ok(mut d) = self.available_devices.lock() {
+            *d = devs;
+        }
+    }
+
+    pub fn take_force_refresh(&self) -> bool {
+        self.force_refresh.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn take_device_switch_requested(&self) -> bool {
+        self.device_switch_requested.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn take_save_gpu_off_requested(&self) -> bool {
+        self.save_gpu_off_requested.swap(false, Ordering::AcqRel)
+    }
+}
+
+type HWND = *mut c_void;
+type HINSTANCE = *mut c_void;
+type HICON = *mut c_void;
+type HCURSOR = *mut c_void;
+type HBRUSH = *mut c_void;
+type HMENU = *mut c_void;
+type WPARAM = usize;
+type LPARAM = isize;
+type LRESULT = isize;
+
+const WM_DESTROY: u32 = 0x0002;
+const WM_COMMAND: u32 = 0x0111;
+const WM_POWERBROADCAST: u32 = 0x0218;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+const WM_USER: u32 = 0x0400;
+const WM_TRAYICON: u32 = WM_USER + 1;
+const WM_RBUTTONUP: u32 = 0x0205;
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
+const WM_NULL: u32 = 0x0000;
+
+const NIM_ADD: u32 = 0x0000_0000;
+const NIM_DELETE: u32 = 0x0000_0002;
+const NIF_MESSAGE: u32 = 0x0000_0001;
+const NIF_ICON: u32 = 0x0000_0002;
+const NIF_TIP: u32 = 0x0000_0004;
+
+const MF_STRING: u32 = 0x0000_0000;
+const MF_GRAYED: u32 = 0x0000_0001;
+const MF_DISABLED: u32 = 0x0000_0002;
+const MF_CHECKED: u32 = 0x0000_0008;
+const MF_POPUP: u32 = 0x0000_0010;
+const MF_SEPARATOR: u32 = 0x0000_0800;
+
+const TPM_BOTTOMALIGN: u32 = 0x0020;
+const TPM_LEFTALIGN: u32 = 0x0000;
+const TPM_RIGHTBUTTON: u32 = 0x0002;
+
+const IDI_APPLICATION: *const u16 = 32512 as *const u16;
+const IDC_ARROW: *const u16 = 32512 as *const u16;
+const GWLP_USERDATA: i32 = -21;
+
+const CMD_TOGGLE_PAUSE: usize = 1001;
+const CMD_TOGGLE_RAM: usize = 1002;
+const CMD_TOGGLE_GPU: usize = 1003;
+const CMD_TOGGLE_OFF_WHEN_DISABLED: usize = 1004;
+const CMD_MODE_GRADIENT: usize = 1010;
+const CMD_MODE_AVERAGE: usize = 1011;
+const CMD_MODE_MIRROR: usize = 1012;
+const CMD_BRIGHT_100: usize = 1020;
+const CMD_BRIGHT_75: usize = 1021;
+const CMD_BRIGHT_50: usize = 1022;
+const CMD_BRIGHT_25: usize = 1023;
+const CMD_GPU_FPS_5: usize = 1030;
+const CMD_GPU_FPS_7: usize = 1031;
+const CMD_GPU_FPS_8: usize = 1032;
+const CMD_GPU_FPS_10: usize = 1033;
+const CMD_GPU_FPS_12: usize = 1034;
+const CMD_GPU_FPS_15: usize = 1035;
+const CMD_GPU_SAVE_OFF: usize = 1036;
+const CMD_GPU_MODE_AUTO: usize = 1040;
+const CMD_GPU_MODE_HW_RAINBOW: usize = 1041;
+const CMD_GPU_MODE_HW_MAGIC: usize = 1042;
+const CMD_GPU_MODE_LIVE: usize = 1043;
+const CMD_GPU_SPEED_AUTO: usize = 1050;
+const CMD_GPU_SPEED_SLOW: usize = 1051;
+const CMD_GPU_SPEED_MID: usize = 1052;
+const CMD_GPU_SPEED_FAST: usize = 1053;
+const CMD_DEV_AUTO: usize = 1100;
+const CMD_DEV_BASE: usize = 1101;
+const CMD_DEV_MAX: usize = 1199;
+const CMD_QUIT: usize = 1099;
+
+#[repr(C)]
+struct WndClassExW {
+    cb_size: u32,
+    style: u32,
+    lpfn_wnd_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: HINSTANCE,
+    h_icon: HICON,
+    h_cursor: HCURSOR,
+    hbr_background: HBRUSH,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+    h_icon_sm: HICON,
+}
+
+#[repr(C)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+struct Msg {
+    hwnd: HWND,
+    message: u32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+    time: u32,
+    pt: Point,
+}
+
+#[repr(C)]
+struct NotifyIconDataW {
+    cb_size: u32,
+    h_wnd: HWND,
+    u_id: u32,
+    u_flags: u32,
+    u_callback_message: u32,
+    h_icon: HICON,
+    sz_tip: [u16; 128],
+    dw_state: u32,
+    dw_state_mask: u32,
+    sz_info: [u16; 256],
+    u_timeout_or_version: u32,
+    sz_info_title: [u16; 64],
+    dw_info_flags: u32,
+    guid_item: [u8; 16],
+    h_balloon_icon: HICON,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(lp_module_name: *const u16) -> HINSTANCE;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
+    fn CreateWindowExW(
+        dw_ex_style: u32,
+        lp_class_name: *const u16,
+        lp_window_name: *const u16,
+        dw_style: u32,
+        x: i32,
+        y: i32,
+        n_width: i32,
+        n_height: i32,
+        h_wnd_parent: HWND,
+        h_menu: HMENU,
+        h_instance: HINSTANCE,
+        lp_param: *mut c_void,
+    ) -> HWND;
+    fn DestroyWindow(h_wnd: HWND) -> i32;
+    fn DefWindowProcW(h_wnd: HWND, msg: u32, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
+    fn PostQuitMessage(n_exit_code: i32);
+    fn GetMessageW(lp_msg: *mut Msg, h_wnd: HWND, w_msg_filter_min: u32, w_msg_filter_max: u32) -> i32;
+    fn TranslateMessage(lp_msg: *const Msg) -> i32;
+    fn DispatchMessageW(lp_msg: *const Msg) -> LRESULT;
+    fn PostMessageW(h_wnd: HWND, msg: u32, w_param: WPARAM, l_param: LPARAM) -> i32;
+    fn LoadIconW(h_instance: HINSTANCE, lp_icon_name: *const u16) -> HICON;
+    fn LoadCursorW(h_instance: HINSTANCE, lp_cursor_name: *const u16) -> HCURSOR;
+    fn CreateIcon(
+        h_instance: HINSTANCE,
+        n_width: i32,
+        n_height: i32,
+        c_planes: u8,
+        c_bits_pixel: u8,
+        lpb_and_bits: *const u8,
+        lpb_xor_bits: *const u8,
+    ) -> HICON;
+    fn DestroyIcon(h_icon: HICON) -> i32;
+    fn CreatePopupMenu() -> HMENU;
+    fn DestroyMenu(h_menu: HMENU) -> i32;
+    fn AppendMenuW(h_menu: HMENU, u_flags: u32, u_id_new_item: usize, lp_new_item: *const u16) -> i32;
+    fn TrackPopupMenu(
+        h_menu: HMENU,
+        u_flags: u32,
+        x: i32,
+        y: i32,
+        n_reserved: i32,
+        h_wnd: HWND,
+        prc_rect: *const c_void,
+    ) -> i32;
+    fn GetCursorPos(lp_point: *mut Point) -> i32;
+    fn SetForegroundWindow(h_wnd: HWND) -> i32;
+    fn SetWindowLongPtrW(h_wnd: HWND, n_index: i32, dw_new_long: isize) -> isize;
+    fn GetWindowLongPtrW(h_wnd: HWND, n_index: i32) -> isize;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn Shell_NotifyIconW(dw_message: u32, lp_data: *const NotifyIconDataW) -> i32;
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Builds a 16x16 BGRA icon representing two RGB RAM modules side by side.
+unsafe fn create_rgb_ram_icon(h_instance: HINSTANCE) -> (HICON, bool) {
+    let mut xor_bits = vec![0u8; 16 * 16 * 4];
+    let and_bits = vec![0u8; 16 * 16 / 8];
+    for y in 0..16 {
+        for x in 0..16 {
+            let idx = (y * 16 + x) * 4;
+            let in_stick1 = (3..=6).contains(&x) && (1..=14).contains(&y);
+            let in_stick2 = (9..=12).contains(&x) && (1..=14).contains(&y);
+            if in_stick1 || in_stick2 {
+                let t = y as f32 / 14.0;
+                let (r, g, b) = if t < 0.33 {
+                    (255, (t * 3.0 * 255.0) as u8, 40)
+                } else if t < 0.66 {
+                    (((1.0 - (t - 0.33) * 3.0) * 255.0) as u8, 220, ((t - 0.33) * 3.0 * 255.0) as u8)
+                } else {
+                    (((t - 0.66) * 3.0 * 220.0) as u8, 80, 255)
+                };
+                xor_bits[idx] = b;
+                xor_bits[idx + 1] = g;
+                xor_bits[idx + 2] = r;
+                xor_bits[idx + 3] = 255;
+            } else {
+                xor_bits[idx] = 24;
+                xor_bits[idx + 1] = 24;
+                xor_bits[idx + 2] = 28;
+                xor_bits[idx + 3] = 255;
+            }
+        }
+    }
+    let icon = CreateIcon(h_instance, 16, 16, 1, 32, and_bits.as_ptr(), xor_bits.as_ptr());
+    if !icon.is_null() {
+        (icon, true)
+    } else {
+        (LoadIconW(ptr::null_mut(), IDI_APPLICATION), false)
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_TRAYICON => {
+            let event = (lparam & 0xFFFF) as u32;
+            if event == WM_RBUTTONUP {
+                show_context_menu(hwnd);
+            } else if event == WM_LBUTTONDBLCLK {
+                if let Some(shared) = get_shared(hwnd) {
+                    let was = shared.paused.load(Ordering::Relaxed);
+                    shared.paused.store(!was, Ordering::Relaxed);
+                    if was {
+                        shared.force_refresh.store(true, Ordering::Release);
+                    }
+                }
+            }
+            0
+        }
+        WM_POWERBROADCAST => {
+            if matches!(wparam, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) {
+                if let Some(shared) = get_shared(hwnd) {
+                    shared.force_refresh.store(true, Ordering::Release);
+                }
+            }
+            1
+        }
+        WM_COMMAND => {
+            let cmd = wparam & 0xFFFF;
+            if let Some(shared) = get_shared(hwnd) {
+                let mut changed = false;
+                match cmd {
+                    CMD_TOGGLE_PAUSE => {
+                        let was = shared.paused.load(Ordering::Relaxed);
+                        shared.paused.store(!was, Ordering::Relaxed);
+                        if was {
+                            shared.force_refresh.store(true, Ordering::Release);
+                        }
+                    }
+                    CMD_TOGGLE_RAM => {
+                        if let Ok(mut s) = shared.settings.lock() {
+                            s.sync_ram = !s.sync_ram;
+                            if s.sync_ram {
+                                shared.force_refresh.store(true, Ordering::Release);
+                            }
+                            changed = true;
+                        }
+                    }
+                    CMD_TOGGLE_GPU => {
+                        if let Ok(mut s) = shared.settings.lock() {
+                            s.sync_gpu = !s.sync_gpu;
+                            if s.sync_gpu {
+                                shared.force_refresh.store(true, Ordering::Release);
+                            }
+                            changed = true;
+                        }
+                    }
+                    CMD_TOGGLE_OFF_WHEN_DISABLED => {
+                        if let Ok(mut s) = shared.settings.lock() {
+                            s.off_when_disabled = !s.off_when_disabled;
+                            logging::log_info(&format!(
+                                "Standard bei deaktiviertem Sync im Tray auf '{}' gestellt.",
+                                if s.off_when_disabled {
+                                    "LEDs aus"
+                                } else {
+                                    "Letzte Farbe halten"
+                                }
+                            ));
+                            shared.force_refresh.store(true, Ordering::Release);
+                            changed = true;
+                        }
+                    }
+                    CMD_GPU_SAVE_OFF => {
+                        shared.save_gpu_off_requested.store(true, Ordering::Release);
+                    }
+                    CMD_MODE_GRADIENT => changed = set_mode(shared, MappingMode::Gradient),
+                    CMD_MODE_AVERAGE => changed = set_mode(shared, MappingMode::Average),
+                    CMD_MODE_MIRROR => changed = set_mode(shared, MappingMode::Mirror),
+                    CMD_BRIGHT_100 => changed = set_brightness(shared, 100),
+                    CMD_BRIGHT_75 => changed = set_brightness(shared, 75),
+                    CMD_BRIGHT_50 => changed = set_brightness(shared, 50),
+                    CMD_BRIGHT_25 => changed = set_brightness(shared, 25),
+                    CMD_GPU_FPS_5 => changed = set_gpu_fps(shared, 5),
+                    CMD_GPU_FPS_7 => changed = set_gpu_fps(shared, 7),
+                    CMD_GPU_FPS_8 => changed = set_gpu_fps(shared, 8),
+                    CMD_GPU_FPS_10 => changed = set_gpu_fps(shared, 10),
+                    CMD_GPU_FPS_12 => changed = set_gpu_fps(shared, 12),
+                    CMD_GPU_FPS_15 => changed = set_gpu_fps(shared, 15),
+                    CMD_GPU_MODE_AUTO => changed = set_gpu_mode(shared, GpuSyncMode::Auto),
+                    CMD_GPU_MODE_HW_RAINBOW => {
+                        changed = set_gpu_mode(shared, GpuSyncMode::HardwareRainbow)
+                    }
+                    CMD_GPU_MODE_HW_MAGIC => {
+                        changed = set_gpu_mode(shared, GpuSyncMode::HardwareMagic)
+                    }
+                    CMD_GPU_MODE_LIVE => changed = set_gpu_mode(shared, GpuSyncMode::Live),
+                    CMD_GPU_SPEED_AUTO => changed = set_gpu_speed(shared, GpuSpeedSetting::Auto),
+                    CMD_GPU_SPEED_SLOW => changed = set_gpu_speed(shared, GpuSpeedSetting::Slow),
+                    CMD_GPU_SPEED_MID => changed = set_gpu_speed(shared, GpuSpeedSetting::Mid),
+                    CMD_GPU_SPEED_FAST => changed = set_gpu_speed(shared, GpuSpeedSetting::Fast),
+                    CMD_DEV_AUTO => {
+                        if let Ok(mut s) = shared.settings.lock() {
+                            s.device_filter = None;
+                            changed = true;
+                        }
+                        shared.device_switch_requested.store(true, Ordering::Release);
+                    }
+                    c if (CMD_DEV_BASE..=CMD_DEV_MAX).contains(&c) => {
+                        let idx = c - CMD_DEV_BASE;
+                        let picked = shared
+                            .available_devices
+                            .lock()
+                            .ok()
+                            .and_then(|devs| devs.get(idx).map(|(m, _)| m.clone()));
+                        if let Some(model) = picked {
+                            if let Ok(mut s) = shared.settings.lock() {
+                                s.device_filter = Some(model);
+                                changed = true;
+                            }
+                            shared.device_switch_requested.store(true, Ordering::Release);
+                        }
+                    }
+                    CMD_QUIT => {
+                        shared.running.store(false, Ordering::Relaxed);
+                        DestroyWindow(hwnd);
+                    }
+                    _ => {}
+                }
+                if changed {
+                    if let Ok(s) = shared.settings.lock() {
+                        sync_engine::persist_settings(&shared.config_path, &s);
+                    }
+                }
+            }
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn set_mode(shared: &SharedSyncState, mode: MappingMode) -> bool {
+    if let Ok(mut s) = shared.settings.lock() {
+        s.mode = mode;
+        return true;
+    }
+    false
+}
+
+fn set_brightness(shared: &SharedSyncState, val: u8) -> bool {
+    if let Ok(mut s) = shared.settings.lock() {
+        s.brightness = val;
+        return true;
+    }
+    false
+}
+
+fn set_gpu_fps(shared: &SharedSyncState, val: u32) -> bool {
+    if let Ok(mut s) = shared.settings.lock() {
+        let clamped = val.clamp(1, 30);
+        s.gpu_fps = clamped;
+        shared.force_refresh.store(true, Ordering::Release);
+        logging::log_info(&format!(
+            "GPU-Aktualisierungsrate im Tray auf {} Hz gestellt.",
+            clamped
+        ));
+        return true;
+    }
+    false
+}
+
+fn set_gpu_mode(shared: &SharedSyncState, mode: GpuSyncMode) -> bool {
+    if let Ok(mut s) = shared.settings.lock() {
+        s.gpu_mode = mode;
+        shared.force_refresh.store(true, Ordering::Release);
+        logging::log_info(&format!("GPU-Modus im Tray auf '{}' gestellt.", mode.label()));
+        return true;
+    }
+    false
+}
+
+fn set_gpu_speed(shared: &SharedSyncState, speed: GpuSpeedSetting) -> bool {
+    if let Ok(mut s) = shared.settings.lock() {
+        s.gpu_speed = speed;
+        shared.force_refresh.store(true, Ordering::Release);
+        logging::log_info(&format!(
+            "GPU-Effekt-Tempo im Tray auf '{}' gestellt.",
+            speed.label()
+        ));
+        return true;
+    }
+    false
+}
+
+unsafe fn get_shared<'a>(hwnd: HWND) -> Option<&'a SharedSyncState> {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SharedSyncState;
+    if ptr.is_null() {
+        None
+    } else {
+        Some(&*ptr)
+    }
+}
+
+unsafe fn show_context_menu(hwnd: HWND) {
+    let Some(shared) = get_shared(hwnd) else {
+        return;
+    };
+    let paused = shared.paused.load(Ordering::Relaxed);
+    let (
+        device_filter,
+        mode,
+        brightness,
+        gpu_fps,
+        gpu_mode,
+        gpu_speed,
+        sync_ram,
+        sync_gpu,
+        off_when_disabled,
+    ) = shared
+        .settings
+        .lock()
+        .map(|s| {
+            (
+                s.device_filter.clone(),
+                s.mode,
+                s.brightness,
+                s.gpu_fps,
+                s.gpu_mode,
+                s.gpu_speed,
+                s.sync_ram,
+                s.sync_gpu,
+                s.off_when_disabled,
+            )
+        })
+        .unwrap_or((
+            None,
+            MappingMode::Gradient,
+            100,
+            7,
+            GpuSyncMode::Auto,
+            GpuSpeedSetting::Auto,
+            true,
+            true,
+            true,
+        ));
+    let gpu_name = shared.gpu_name.lock().ok().and_then(|g| g.clone());
+    let status = shared
+        .status_text
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_else(|_| "Aktiv".to_string());
+    let devices = shared
+        .available_devices
+        .lock()
+        .map(|d| d.clone())
+        .unwrap_or_default();
+
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+
+    let status_line = to_wide(&format!(
+        "Status: {}",
+        if paused { "Pausiert" } else { status.as_str() }
+    ));
+    AppendMenuW(menu, MF_STRING | MF_GRAYED | MF_DISABLED, 0, status_line.as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+
+    let pause_label = to_wide(if paused { "Sync fortsetzen" } else { "Sync pausieren" });
+    AppendMenuW(menu, MF_STRING, CMD_TOGGLE_PAUSE, pause_label.as_ptr());
+
+    let ram_flag = MF_STRING | if sync_ram { MF_CHECKED } else { 0 };
+    let ram_lbl = to_wide("Ziel: Trident Z5 RAM");
+    AppendMenuW(menu, ram_flag, CMD_TOGGLE_RAM, ram_lbl.as_ptr());
+
+    let (gpu_flag, gpu_lbl_str) = match &gpu_name {
+        Some(name) => (
+            MF_STRING | if sync_gpu { MF_CHECKED } else { 0 },
+            format!("Ziel: {name}"),
+        ),
+        None => (
+            MF_STRING | MF_GRAYED | MF_DISABLED,
+            "Ziel: MSI GPU (nicht erkannt)".to_string(),
+        ),
+    };
+    let gpu_lbl = to_wide(&gpu_lbl_str);
+    AppendMenuW(menu, gpu_flag, CMD_TOGGLE_GPU, gpu_lbl.as_ptr());
+
+    if gpu_name.is_some() {
+        let gpu_mode_submenu = CreatePopupMenu();
+        if !gpu_mode_submenu.is_null() {
+            let modes_list: [(usize, GpuSyncMode, &str); 4] = [
+                (
+                    CMD_GPU_MODE_AUTO,
+                    GpuSyncMode::Auto,
+                    "Auto (Rainbow-Hardware + Live)",
+                ),
+                (
+                    CMD_GPU_MODE_HW_RAINBOW,
+                    GpuSyncMode::HardwareRainbow,
+                    "Hardware-Rainbow (flüssig)",
+                ),
+                (
+                    CMD_GPU_MODE_HW_MAGIC,
+                    GpuSyncMode::HardwareMagic,
+                    "Hardware-ColorCycle (Magic)",
+                ),
+                (
+                    CMD_GPU_MODE_LIVE,
+                    GpuSyncMode::Live,
+                    "Live-Sync (Static)",
+                ),
+            ];
+            for (cmd, m, text) in modes_list {
+                let flag = MF_STRING | if gpu_mode == m { MF_CHECKED } else { 0 };
+                let lbl = to_wide(text);
+                AppendMenuW(gpu_mode_submenu, flag, cmd, lbl.as_ptr());
+            }
+            let mode_menu_lbl = to_wide("GPU-Modus");
+            AppendMenuW(
+                menu,
+                MF_POPUP,
+                gpu_mode_submenu as usize,
+                mode_menu_lbl.as_ptr(),
+            );
+        }
+
+        let gpu_speed_submenu = CreatePopupMenu();
+        if !gpu_speed_submenu.is_null() {
+            let speeds: [(usize, GpuSpeedSetting, &str); 4] = [
+                (CMD_GPU_SPEED_AUTO, GpuSpeedSetting::Auto, "Auto (aus iCUE)"),
+                (CMD_GPU_SPEED_SLOW, GpuSpeedSetting::Slow, "Langsam"),
+                (CMD_GPU_SPEED_MID, GpuSpeedSetting::Mid, "Mittel"),
+                (CMD_GPU_SPEED_FAST, GpuSpeedSetting::Fast, "Schnell"),
+            ];
+            for (cmd, sp, text) in speeds {
+                let flag = MF_STRING | if gpu_speed == sp { MF_CHECKED } else { 0 };
+                let lbl = to_wide(text);
+                AppendMenuW(gpu_speed_submenu, flag, cmd, lbl.as_ptr());
+            }
+            let speed_menu_lbl = to_wide("GPU-Effekt-Tempo");
+            AppendMenuW(
+                menu,
+                MF_POPUP,
+                gpu_speed_submenu as usize,
+                speed_menu_lbl.as_ptr(),
+            );
+        }
+
+        let gpu_rate_submenu = CreatePopupMenu();
+        if !gpu_rate_submenu.is_null() {
+            let rates: [(usize, u32, &str); 6] = [
+                (CMD_GPU_FPS_5, 5, "5 Hz (200 ms – sicher)"),
+                (CMD_GPU_FPS_7, 7, "7 Hz (143 ms – Standard)"),
+                (CMD_GPU_FPS_8, 8, "8 Hz (125 ms)"),
+                (CMD_GPU_FPS_10, 10, "10 Hz (100 ms)"),
+                (CMD_GPU_FPS_12, 12, "12 Hz (83 ms)"),
+                (CMD_GPU_FPS_15, 15, "15 Hz (67 ms – synchron)"),
+            ];
+            for (cmd, hz, text) in rates {
+                let flag = MF_STRING | if gpu_fps == hz { MF_CHECKED } else { 0 };
+                let lbl = to_wide(text);
+                AppendMenuW(gpu_rate_submenu, flag, cmd, lbl.as_ptr());
+            }
+            let rate_menu_lbl = to_wide("GPU-Rate (Hz)");
+            AppendMenuW(
+                menu,
+                MF_POPUP,
+                gpu_rate_submenu as usize,
+                rate_menu_lbl.as_ptr(),
+            );
+        }
+        let save_off_lbl = to_wide("GPU-Standard (Flash): Aus speichern");
+        AppendMenuW(menu, MF_STRING, CMD_GPU_SAVE_OFF, save_off_lbl.as_ptr());
+    }
+
+    let off_flag = MF_STRING | if off_when_disabled { MF_CHECKED } else { 0 };
+    let off_lbl = to_wide("Bei deaktiviertem Sync: LEDs aus");
+    AppendMenuW(menu, off_flag, CMD_TOGGLE_OFF_WHEN_DISABLED, off_lbl.as_ptr());
+
+    // Source device submenu
+    let dev_submenu = CreatePopupMenu();
+    if !dev_submenu.is_null() {
+        let auto_flag = MF_STRING | if device_filter.is_none() { MF_CHECKED } else { 0 };
+        let auto_lbl = to_wide("Automatisch (meiste LEDs)");
+        AppendMenuW(dev_submenu, auto_flag, CMD_DEV_AUTO, auto_lbl.as_ptr());
+        if !devices.is_empty() {
+            AppendMenuW(dev_submenu, MF_SEPARATOR, 0, ptr::null());
+            for (i, (model, leds)) in devices.iter().take(90).enumerate() {
+                let checked = device_filter
+                    .as_deref()
+                    .is_some_and(|f| model.to_ascii_lowercase().contains(&f.to_ascii_lowercase()));
+                let flag = MF_STRING | if checked { MF_CHECKED } else { 0 };
+                let lbl = to_wide(&format!("{model} ({leds} LEDs)"));
+                AppendMenuW(dev_submenu, flag, CMD_DEV_BASE + i, lbl.as_ptr());
+            }
+        }
+        let dev_menu_lbl = to_wide("Quellgerät (iCUE)");
+        AppendMenuW(menu, MF_POPUP, dev_submenu as usize, dev_menu_lbl.as_ptr());
+    }
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+
+    let mode_flag = |m: MappingMode| -> u32 {
+        MF_STRING | if mode == m { MF_CHECKED } else { 0 }
+    };
+    let l_grad = to_wide("Modus: Gradient");
+    let l_avg = to_wide("Modus: Durchschnitt");
+    let l_mir = to_wide("Modus: Mirror (1:1)");
+    AppendMenuW(menu, mode_flag(MappingMode::Gradient), CMD_MODE_GRADIENT, l_grad.as_ptr());
+    AppendMenuW(menu, mode_flag(MappingMode::Average), CMD_MODE_AVERAGE, l_avg.as_ptr());
+    AppendMenuW(menu, mode_flag(MappingMode::Mirror), CMD_MODE_MIRROR, l_mir.as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+
+    let bright_flag = |b: u8| -> u32 {
+        MF_STRING | if brightness == b { MF_CHECKED } else { 0 }
+    };
+    let b100 = to_wide("Helligkeit: 100%");
+    let b75 = to_wide("Helligkeit: 75%");
+    let b50 = to_wide("Helligkeit: 50%");
+    let b25 = to_wide("Helligkeit: 25%");
+    AppendMenuW(menu, bright_flag(100), CMD_BRIGHT_100, b100.as_ptr());
+    AppendMenuW(menu, bright_flag(75), CMD_BRIGHT_75, b75.as_ptr());
+    AppendMenuW(menu, bright_flag(50), CMD_BRIGHT_50, b50.as_ptr());
+    AppendMenuW(menu, bright_flag(25), CMD_BRIGHT_25, b25.as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+
+    let quit_label = to_wide("Beenden");
+    AppendMenuW(menu, MF_STRING, CMD_QUIT, quit_label.as_ptr());
+
+    let mut pt = Point { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(
+        menu,
+        TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        ptr::null(),
+    );
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+}
+
+/// Runs the blocking Win32 tray message loop on the current thread until the user selects Quit.
+pub fn run_tray_loop(shared: Arc<SharedSyncState>) -> Result<(), String> {
+    unsafe {
+        let h_instance = GetModuleHandleW(ptr::null());
+        let class_name = to_wide("iCueSyncConnectorTrayClass");
+        let (icon, owns_icon) = create_rgb_ram_icon(h_instance);
+
+        let wc = WndClassExW {
+            cb_size: std::mem::size_of::<WndClassExW>() as u32,
+            style: 0,
+            lpfn_wnd_proc: wnd_proc,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance,
+            h_icon: icon,
+            h_cursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+            hbr_background: ptr::null_mut(),
+            lpsz_menu_name: ptr::null(),
+            lpsz_class_name: class_name.as_ptr(),
+            h_icon_sm: icon,
+        };
+        RegisterClassExW(&wc);
+
+        let win_title = to_wide("iCue Sync Connector");
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            win_title.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            h_instance,
+            ptr::null_mut(),
+        );
+        if hwnd.is_null() {
+            if owns_icon {
+                DestroyIcon(icon);
+            }
+            return Err("Konnte verstecktes Tray-Fenster nicht erstellen".to_string());
+        }
+
+        let raw_shared = Arc::into_raw(shared.clone());
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_shared as isize);
+
+        let mut nid = NotifyIconDataW {
+            cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
+            h_wnd: hwnd,
+            u_id: 1,
+            u_flags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            u_callback_message: WM_TRAYICON,
+            h_icon: icon,
+            sz_tip: [0; 128],
+            dw_state: 0,
+            dw_state_mask: 0,
+            sz_info: [0; 256],
+            u_timeout_or_version: 0,
+            sz_info_title: [0; 64],
+            dw_info_flags: 0,
+            guid_item: [0; 16],
+            h_balloon_icon: ptr::null_mut(),
+        };
+        let tip = "iCue Sync Connector";
+        for (dst, ch) in nid.sz_tip.iter_mut().zip(tip.encode_utf16()) {
+            *dst = ch;
+        }
+        Shell_NotifyIconW(NIM_ADD, &nid);
+
+        let mut msg = Msg {
+            hwnd: ptr::null_mut(),
+            message: 0,
+            w_param: 0,
+            l_param: 0,
+            time: 0,
+            pt: Point { x: 0, y: 0 },
+        };
+        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            if !shared.running.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        drop(Arc::from_raw(raw_shared));
+        if owns_icon {
+            DestroyIcon(icon);
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,33 @@
+# Beispielkonfiguration für iCue Sync Connector
+# Als "config.toml" unter %LOCALAPPDATA%\iCue Sync Connector\ (oder neben der .exe) speichern.
+
+# Teilstring des Corsair-Quellgeräts (leer lassen = Gerät mit den meisten LEDs)
+# device = "Commander CORE XT"
+
+# Zuordnungsmodus für RAM: "gradient", "average" oder "mirror"
+mode = "gradient"
+
+# Bildrate für RAM in Hz (1..=60; 15-20 Hz ist optimal für SMBus)
+fps = 15
+
+# Ziel-Bildrate für MSI GPU Live-Sync in Hz (1..=30; Standard: 7)
+gpu_fps = 7
+
+# GPU-Modus: "auto", "hardware-rainbow", "hardware-magic" oder "live"
+gpu_mode = "auto"
+
+# Tempo für eingebauten GPU-Hardware-Effekt: "auto", "slow", "mid" oder "fast"
+gpu_speed = "auto"
+
+# Helligkeit in Prozent (0..=100)
+brightness = 100
+
+# Zielgeräte aktivieren/deaktivieren
+sync_ram = true
+sync_gpu = true
+
+# Bei deaktiviertem/pausiertem Sync LEDs automatisch ausschalten
+off_when_disabled = true
+
+# Optionale manuelle RAM-Effekt-ID aus `probe`
+# effect_id = 0

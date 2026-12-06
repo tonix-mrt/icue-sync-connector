@@ -1,0 +1,7 @@
+/target/
+/installer/target/
+/dist/
+config.toml
+*.log
+sdk/iCUESDK/
+sdk/iCUESDK_4.0.84.zip

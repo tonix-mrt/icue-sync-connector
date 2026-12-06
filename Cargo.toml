@@ -1,0 +1,28 @@
+[package]
+name = "icue-sync-connector"
+version = "1.0.0"
+edition = "2021"
+description = "iCue Sync Connector — Syncs Corsair iCUE 5 RGB lighting to G.SKILL Trident Z5 DDR5 RAM and MSI RTX 40/50 GPUs"
+license = "MIT"
+
+[lib]
+name = "icue_sync_connector"
+path = "src/lib.rs"
+
+[[bin]]
+name = "icue-sync-connector"
+path = "src/main.rs"
+
+[[bin]]
+name = "icue-sync-connector-tray"
+path = "src/bin/tray_app.rs"
+
+[dependencies]
+clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"

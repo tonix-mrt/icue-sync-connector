@@ -1,0 +1,1215 @@
+use crate::aac_hal::ComSession;
+use crate::config::{BridgeConfig, GpuSpeedSetting, GpuSyncMode};
+use crate::icue_sdk::{CorsairError, CorsairSessionState, IcueClient, IcueDevice};
+use crate::logging;
+use crate::mapper::{map_colors, should_send, MappingMode};
+use crate::msi_gpu::{
+    quantize_hw_brightness, GpuEffectSpeed, GpuHardwareEffect, MsiGpuDevice, NvApiSession,
+};
+use crate::tray::{SharedSyncState, SyncRuntimeSettings};
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const GPU_DEADBAND_THRESHOLD: u8 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetAction {
+    Sync,
+    TurnOff,
+    Idle,
+}
+
+/// Decides whether a target should sync live colors, turn LEDs off once, or stay idle.
+pub fn decide_target_action(
+    target_enabled: bool,
+    paused: bool,
+    off_when_disabled: bool,
+    already_off: bool,
+) -> TargetAction {
+    if target_enabled && !paused {
+        TargetAction::Sync
+    } else if off_when_disabled && !already_off {
+        TargetAction::TurnOff
+    } else {
+        TargetAction::Idle
+    }
+}
+
+/// Computes the minimum delay between IT8232 GPU I2C commits for a given Hz target.
+pub fn gpu_interval_from_fps(gpu_fps: u32) -> Duration {
+    let clamped = gpu_fps.clamp(1, 30) as u64;
+    Duration::from_millis((1000 / clamped).max(33))
+}
+
+/// Picks the Corsair source device. When no filter is set, prefers the device with the highest `led_count`.
+pub fn pick_source_device(devices: &[IcueDevice], filter: Option<&str>) -> Option<IcueDevice> {
+    let mut with_leds: Vec<&IcueDevice> = devices.iter().filter(|d| d.led_count > 0).collect();
+    if let Some(f) = filter {
+        let needle = f.trim().to_ascii_lowercase();
+        if !needle.is_empty() {
+            if let Some(found) = with_leds.iter().find(|d| {
+                d.model.to_ascii_lowercase().contains(&needle)
+                    || d.id.to_ascii_lowercase().contains(&needle)
+            }) {
+                return Some((*found).clone());
+            }
+        }
+    }
+    with_leds.sort_by(|a, b| b.led_count.cmp(&a.led_count).then_with(|| a.model.cmp(&b.model)));
+    with_leds.into_iter().next().cloned()
+}
+
+/// Returns true if the GPU color changed significantly (`>= threshold` on any channel) or hit an exact boundary `(0,0,0)` / `(255,255,255)`.
+pub fn gpu_color_changed(
+    prev: Option<(u8, u8, u8)>,
+    next: (u8, u8, u8),
+    threshold: u8,
+) -> bool {
+    let Some(p) = prev else {
+        return true;
+    };
+    if p == next {
+        return false;
+    }
+    if next == (0, 0, 0) || next == (255, 255, 255) {
+        return true;
+    }
+    let dr = p.0.abs_diff(next.0);
+    let dg = p.1.abs_diff(next.1);
+    let db = p.2.abs_diff(next.2);
+    dr.max(dg).max(db) >= threshold
+}
+
+/// Converts 8-bit RGB to HSV `(hue_deg 0..360, sat 0..1, val 0..1)`.
+pub fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+    let sat = if max <= 0.0 { 0.0 } else { delta / max };
+    let hue = if delta <= 1e-6 {
+        0.0
+    } else if (max - rf).abs() < 1e-6 {
+        60.0 * (((gf - bf) / delta).rem_euclid(6.0))
+    } else if (max - gf).abs() < 1e-6 {
+        60.0 * (((bf - rf) / delta) + 2.0)
+    } else {
+        60.0 * (((rf - gf) / delta) + 4.0)
+    };
+    (hue, sat, max)
+}
+
+fn signed_hue_delta(from_deg: f32, to_deg: f32) -> f32 {
+    let mut d = (to_deg - from_deg).rem_euclid(360.0);
+    if d > 180.0 {
+        d -= 360.0;
+    }
+    d
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RainbowState {
+    Inactive,
+    Active {
+        speed: GpuEffectSpeed,
+        reverse_direction: bool,
+    },
+}
+
+/// Sliding-window hue velocity detector that distinguishes iCUE rainbow cycles from static/other effects.
+pub struct RainbowDetector {
+    samples: VecDeque<(Instant, (u8, u8, u8), f32, f32, f32)>,
+    active: bool,
+    last_speed: GpuEffectSpeed,
+    last_reverse: bool,
+    pending_speed: Option<(GpuEffectSpeed, Instant)>,
+}
+
+impl Default for RainbowDetector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RainbowDetector {
+    pub fn new() -> Self {
+        Self {
+            samples: VecDeque::new(),
+            active: false,
+            last_speed: GpuEffectSpeed::Mid,
+            last_reverse: false,
+            pending_speed: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.samples.clear();
+        self.active = false;
+        self.pending_speed = None;
+    }
+
+    pub fn observe(&mut self, now: Instant, rgb: (u8, u8, u8)) -> RainbowState {
+        let (h, s, v) = rgb_to_hsv(rgb.0, rgb.1, rgb.2);
+        self.samples.push_back((now, rgb, h, s, v));
+        while let Some((ts, _, _, _, _)) = self.samples.front() {
+            if now.saturating_duration_since(*ts) > Duration::from_millis(2400) {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        // Immediate black-exit when the last 2 consecutive samples are black
+        let trailing_black = self
+            .samples
+            .iter()
+            .rev()
+            .take_while(|(_, c, _, _, _)| *c == (0, 0, 0))
+            .count();
+        if trailing_black >= 2 {
+            self.active = false;
+            self.pending_speed = None;
+            return RainbowState::Inactive;
+        }
+
+        let Some(oldest) = self.samples.front() else {
+            return RainbowState::Inactive;
+        };
+        let dt = now.saturating_duration_since(oldest.0).as_secs_f32();
+
+        // Check static color over the last 0.9s
+        if dt >= 0.9 {
+            let mut recent_static_cnt = 0usize;
+            let mut max_diff = 0u8;
+            for (ts, c, _, _, _) in self.samples.iter() {
+                if now.saturating_duration_since(*ts) <= Duration::from_millis(900) {
+                    recent_static_cnt += 1;
+                    max_diff = max_diff
+                        .max(c.0.abs_diff(rgb.0))
+                        .max(c.1.abs_diff(rgb.1))
+                        .max(c.2.abs_diff(rgb.2));
+                }
+            }
+            if recent_static_cnt >= 2 && max_diff <= 4 {
+                self.active = false;
+                self.pending_speed = None;
+                return RainbowState::Inactive;
+            }
+        }
+
+        let mut signed_hue_sum = 0.0f32;
+        let mut abs_hue_sum = 0.0f32;
+        let mut chromatic_act = 0usize;
+        let mut recent_09_total = 0usize;
+        let mut recent_09_chromatic = 0usize;
+
+        let mut prev_h: Option<f32> = None;
+        let mut prev_ok = false;
+        for (ts, _, hue, sat, val) in self.samples.iter() {
+            let ok_act = *sat >= 0.40 && *val >= 0.15;
+            if ok_act {
+                chromatic_act += 1;
+            }
+            if now.saturating_duration_since(*ts) <= Duration::from_millis(900) {
+                recent_09_total += 1;
+                if *sat >= 0.35 && *val >= 0.12 {
+                    recent_09_chromatic += 1;
+                }
+            }
+            if let Some(ph) = prev_h {
+                if prev_ok && *sat >= 0.35 && *val >= 0.12 {
+                    let d = signed_hue_delta(ph, *hue);
+                    signed_hue_sum += d;
+                    abs_hue_sum += d.abs();
+                }
+            }
+            prev_h = Some(*hue);
+            prev_ok = *sat >= 0.35 && *val >= 0.12;
+        }
+
+        let monotonicity = signed_hue_sum.abs() / abs_hue_sum.max(1.0);
+        let speed_from_deg_per_sec = |dps: f32| -> GpuEffectSpeed {
+            if dps < 25.0 {
+                GpuEffectSpeed::Slow
+            } else if dps <= 85.0 {
+                GpuEffectSpeed::Mid
+            } else {
+                GpuEffectSpeed::Fast
+            }
+        };
+
+        if !self.active {
+            if dt >= 0.9
+                && self.samples.len() >= 6
+                && chromatic_act * 4 >= self.samples.len() * 3
+                && signed_hue_sum.abs() >= 30.0
+                && monotonicity >= 0.80
+            {
+                let dps = signed_hue_sum.abs() / dt.max(0.1);
+                self.active = true;
+                self.last_speed = speed_from_deg_per_sec(dps);
+                self.last_reverse = signed_hue_sum < 0.0;
+                self.pending_speed = None;
+                return RainbowState::Active {
+                    speed: self.last_speed,
+                    reverse_direction: self.last_reverse,
+                };
+            }
+            return RainbowState::Inactive;
+        }
+
+        // Currently active: check exit conditions
+        if recent_09_total >= 3 && (recent_09_chromatic * 10) < (recent_09_total * 3) {
+            self.active = false;
+            self.pending_speed = None;
+            return RainbowState::Inactive;
+        }
+        if abs_hue_sum >= 35.0 && monotonicity < 0.50 {
+            self.active = false;
+            self.pending_speed = None;
+            return RainbowState::Inactive;
+        }
+
+        if dt >= 0.9 && signed_hue_sum.abs() >= 15.0 {
+            let cand_speed = speed_from_deg_per_sec(signed_hue_sum.abs() / dt.max(0.1));
+            if cand_speed != self.last_speed {
+                match self.pending_speed {
+                    Some((ps, since)) if ps == cand_speed => {
+                        if now.saturating_duration_since(since) >= Duration::from_millis(1800) {
+                            self.last_speed = cand_speed;
+                            self.pending_speed = None;
+                        }
+                    }
+                    _ => {
+                        self.pending_speed = Some((cand_speed, now));
+                    }
+                }
+            } else {
+                self.pending_speed = None;
+            }
+        }
+
+        RainbowState::Active {
+            speed: self.last_speed,
+            reverse_direction: self.last_reverse,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GpuCommand {
+    StaticColor(u8, u8, u8),
+    HardwareEffect {
+        effect: GpuHardwareEffect,
+        speed: GpuEffectSpeed,
+        brightness: u8,
+        reverse_direction: bool,
+    },
+}
+
+struct GpuMailbox {
+    pending: Option<GpuCommand>,
+    force_reinit: bool,
+    save_off: bool,
+    interval_ms: u64,
+    target_seq: u64,
+    done_seq: u64,
+    stop: bool,
+}
+
+struct GpuWriterHandle {
+    mailbox: Arc<(Mutex<GpuMailbox>, Condvar)>,
+    join_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl GpuWriterHandle {
+    fn spawn(gpus: Vec<MsiGpuDevice>, initial_gpu_fps: u32) -> Self {
+        let initial_interval = gpu_interval_from_fps(initial_gpu_fps).as_millis() as u64;
+        let mailbox = Arc::new((
+            Mutex::new(GpuMailbox {
+                pending: None,
+                force_reinit: false,
+                save_off: false,
+                interval_ms: initial_interval,
+                target_seq: 0,
+                done_seq: 0,
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_box = mailbox.clone();
+        let join_handle = thread::Builder::new()
+            .name("gpu-rgb-writer".to_string())
+            .spawn(move || {
+                let (mu, cv) = &*worker_box;
+                let mut last_commit: Option<Instant> = None;
+                let mut logged_err = false;
+                let mut logged_first_ok = false;
+                loop {
+                    let (cmd, reinit, save_off, interval_ms, req_seq) = {
+                        let mut guard = mu.lock().unwrap();
+                        while guard.pending.is_none() && !guard.save_off && !guard.stop {
+                            guard = cv.wait(guard).unwrap();
+                        }
+                        if guard.stop {
+                            break;
+                        }
+                        let interval = Duration::from_millis(guard.interval_ms);
+                        if let Some(prev) = last_commit {
+                            let elapsed = prev.elapsed();
+                            if elapsed < interval {
+                                (guard, _) =
+                                    cv.wait_timeout(guard, interval - elapsed).unwrap();
+                                drop(guard);
+                                continue;
+                            }
+                        }
+                        let c = guard.pending.take();
+                        let r = std::mem::replace(&mut guard.force_reinit, false);
+                        let s = std::mem::replace(&mut guard.save_off, false);
+                        let iv = guard.interval_ms;
+                        let seq = guard.target_seq;
+                        (c, r, s, iv, seq)
+                    };
+
+                    if save_off || cmd.is_some() {
+                        let commit_start = Instant::now();
+                        if save_off {
+                            for gpu in &gpus {
+                                match gpu.set_off().and_then(|_| gpu.save_to_flash()) {
+                                    Ok(()) => {
+                                        logging::log_info(&format!(
+                                            "MSI GPU Standard-Beleuchtung im Flash auf AUS gespeichert ({}).",
+                                            gpu.name
+                                        ));
+                                        logged_err = false;
+                                    }
+                                    Err(e) => {
+                                        logging::log_error(&format!(
+                                            "MSI GPU Flash-Save Fehler ({}): {e}",
+                                            gpu.name
+                                        ));
+                                    }
+                                }
+                            }
+                        } else if let Some(c) = cmd {
+                            match c {
+                                GpuCommand::StaticColor(r, g, b) => {
+                                    for gpu in &gpus {
+                                        if reinit {
+                                            gpu.reset_mode_state();
+                                        }
+                                        if let Err(e) = gpu.set_color(r, g, b) {
+                                            gpu.reset_mode_state();
+                                            if !logged_err {
+                                                logging::log_error(&format!(
+                                                    "MSI GPU Write-Fehler ({}): {e}",
+                                                    gpu.name
+                                                ));
+                                                logged_err = true;
+                                            }
+                                        } else {
+                                            if !logged_first_ok {
+                                                logging::log_info(&format!(
+                                                    "MSI GPU erster Farb-Sync gesendet ({}): #{r:02X}{g:02X}{b:02X} (Intervall {} ms)",
+                                                    gpu.name,
+                                                    interval_ms
+                                                ));
+                                                logged_first_ok = true;
+                                            }
+                                            logged_err = false;
+                                        }
+                                    }
+                                }
+                                GpuCommand::HardwareEffect {
+                                    effect,
+                                    speed,
+                                    brightness,
+                                    reverse_direction,
+                                } => {
+                                    for gpu in &gpus {
+                                        if let Err(e) = gpu.set_hardware_effect(
+                                            effect,
+                                            speed,
+                                            brightness,
+                                            reverse_direction,
+                                        ) {
+                                            if !logged_err {
+                                                logging::log_error(&format!(
+                                                    "MSI GPU Hardware-Effekt-Fehler ({}): {e}",
+                                                    gpu.name
+                                                ));
+                                                logged_err = true;
+                                            }
+                                        } else {
+                                            logged_err = false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        last_commit = Some(commit_start);
+                    }
+
+                    if let Ok(mut guard) = mu.lock() {
+                        guard.done_seq = guard.done_seq.max(req_seq);
+                        cv.notify_all();
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            mailbox,
+            join_handle,
+        }
+    }
+
+    fn send(&self, rgb: (u8, u8, u8)) {
+        let (mu, cv) = &*self.mailbox;
+        if let Ok(mut guard) = mu.lock() {
+            guard.pending = Some(GpuCommand::StaticColor(rgb.0, rgb.1, rgb.2));
+            cv.notify_one();
+        }
+    }
+
+    fn send_hardware_effect(
+        &self,
+        effect: GpuHardwareEffect,
+        speed: GpuEffectSpeed,
+        brightness: u8,
+        reverse_direction: bool,
+    ) {
+        let (mu, cv) = &*self.mailbox;
+        if let Ok(mut guard) = mu.lock() {
+            guard.pending = Some(GpuCommand::HardwareEffect {
+                effect,
+                speed,
+                brightness,
+                reverse_direction,
+            });
+            cv.notify_one();
+        }
+    }
+
+    /// Sends `(0, 0, 0)` (`MODE_OFF`) and waits up to 1s for the I2C commit to finish (used on shutdown).
+    fn turn_off_blocking(&self) {
+        let (mu, cv) = &*self.mailbox;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        if let Ok(mut guard) = mu.lock() {
+            guard.pending = Some(GpuCommand::StaticColor(0, 0, 0));
+            guard.target_seq = guard.target_seq.saturating_add(1);
+            let my_seq = guard.target_seq;
+            cv.notify_all();
+            while guard.done_seq < my_seq && !guard.stop {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (next_guard, _) = cv.wait_timeout(guard, deadline - now).unwrap();
+                guard = next_guard;
+            }
+        }
+    }
+
+    /// Explicitly sets GPU LEDs off and persists that default into GPU onboard flash (`REG_SAVE`).
+    fn save_off_to_flash(&self) {
+        let (mu, cv) = &*self.mailbox;
+        if let Ok(mut guard) = mu.lock() {
+            guard.save_off = true;
+            guard.pending = None;
+            cv.notify_one();
+        }
+    }
+
+    /// Updates the minimum interval between I2C commits when `gpu_fps` changes at runtime.
+    pub fn set_fps(&self, gpu_fps: u32) {
+        let new_ms = gpu_interval_from_fps(gpu_fps).as_millis() as u64;
+        let (mu, cv) = &*self.mailbox;
+        if let Ok(mut guard) = mu.lock() {
+            if guard.interval_ms != new_ms {
+                guard.interval_ms = new_ms;
+                cv.notify_one();
+            }
+        }
+    }
+
+    /// Requests re-initialization of GPU static mode registers on the next write.
+    pub fn request_reinit(&self) {
+        let (mu, cv) = &*self.mailbox;
+        if let Ok(mut guard) = mu.lock() {
+            guard.force_reinit = true;
+            cv.notify_one();
+        }
+    }
+}
+
+impl Drop for GpuWriterHandle {
+    fn drop(&mut self) {
+        let (mu, cv) = &*self.mailbox;
+        if let Ok(mut guard) = mu.lock() {
+            guard.stop = true;
+            cv.notify_all();
+        }
+        if let Some(jh) = self.join_handle.take() {
+            let _ = jh.join();
+        }
+    }
+}
+
+fn init_msi_gpus(shared: &SharedSyncState, initial_gpu_fps: u32) -> Option<GpuWriterHandle> {
+    match NvApiSession::new().and_then(|sess| sess.find_msi_v2_gpus()) {
+        Ok(gpus) if !gpus.is_empty() => {
+            let primary_name = gpus[0].name.clone();
+            for g in &gpus {
+                let chip_str = g
+                    .chip_id
+                    .map(|c| format!("IT{c:04X} (0x{c:04X})"))
+                    .unwrap_or_else(|| "unbekannt".to_string());
+                logging::log_info(&format!(
+                    "MSI GPU V2 bereit: {} (PCI {:04X}:{:04X} / SUBSYS {:04X}:{:04X}, I2C 0x{:02X}, Chip={}, FW={})",
+                    g.name,
+                    g.vendor_id,
+                    g.device_id,
+                    g.subsys_vendor_id,
+                    g.subsys_device_id,
+                    g.i2c_addr,
+                    chip_str,
+                    g.format_fw_version()
+                ));
+            }
+            shared.set_gpu_name(Some(primary_name));
+            Some(GpuWriterHandle::spawn(gpus, initial_gpu_fps))
+        }
+        Ok(_) => {
+            logging::log_info("Keine unterstützte MSI V2 GPU erkannt – Sync läuft nur für RAM.");
+            shared.set_gpu_name(None);
+            None
+        }
+        Err(e) => {
+            logging::log_info(&format!("NVAPI GPU-Erkennung übersprungen ({e})."));
+            shared.set_gpu_name(None);
+            None
+        }
+    }
+}
+
+fn apply_ram_off(
+    ram_devices: &[crate::aac_hal::AacLedDevice],
+    ram_effects: &[u32],
+    last_ram_frame: &mut Option<Vec<(u8, u8, u8)>>,
+    ram_is_off: &mut bool,
+) {
+    if !ram_devices.is_empty() {
+        for (dev, &eff_id) in ram_devices.iter().zip(ram_effects.iter()) {
+            let zeros = vec![(0u8, 0u8, 0u8); dev.led_count()];
+            if let Err(e) = dev.set_colors(eff_id, &zeros) {
+                logging::log_error(&format!(
+                    "RAM-Write-Fehler beim Ausschalten (DIMM {}): {e}",
+                    dev.index
+                ));
+            }
+        }
+        logging::log_info("RAM-Beleuchtung ausgeschaltet (Sync deaktiviert/pausiert).");
+    }
+    *last_ram_frame = None;
+    *ram_is_off = true;
+}
+
+fn apply_gpu_off(
+    gpu_writer: Option<&GpuWriterHandle>,
+    last_gpu_color: &mut Option<(u8, u8, u8)>,
+    gpu_is_off: &mut bool,
+    blocking: bool,
+) {
+    if let Some(writer) = gpu_writer {
+        if blocking {
+            writer.turn_off_blocking();
+        } else {
+            writer.send((0, 0, 0));
+        }
+        logging::log_info("GPU-Beleuchtung ausgeschaltet (Sync deaktiviert/pausiert).");
+    }
+    *last_gpu_color = Some((0, 0, 0));
+    *gpu_is_off = true;
+}
+
+fn read_settings(shared: &SharedSyncState) -> SyncRuntimeSettings {
+    shared
+        .settings
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or(SyncRuntimeSettings {
+            device_filter: None,
+            mode: MappingMode::Gradient,
+            brightness: 100,
+            fps: 15,
+            gpu_fps: 7,
+            gpu_mode: GpuSyncMode::Auto,
+            gpu_speed: GpuSpeedSetting::Auto,
+            sync_ram: true,
+            sync_gpu: true,
+            off_when_disabled: true,
+        })
+}
+
+fn pick_hw_speed(setting: GpuSpeedSetting, detected: Option<GpuEffectSpeed>) -> GpuEffectSpeed {
+    match setting {
+        GpuSpeedSetting::Slow => GpuEffectSpeed::Slow,
+        GpuSpeedSetting::Mid => GpuEffectSpeed::Mid,
+        GpuSpeedSetting::Fast => GpuEffectSpeed::Fast,
+        GpuSpeedSetting::Auto => detected.unwrap_or(GpuEffectSpeed::Mid),
+    }
+}
+
+pub fn run_sync_worker(
+    shared: Arc<SharedSyncState>,
+    initial_device_filter: Option<String>,
+    effect_override: Option<u32>,
+    sdk_dll: Option<&Path>,
+) -> Result<(), String> {
+    let conflicts = crate::autostart::detect_conflicting_processes();
+    if !conflicts.is_empty() {
+        logging::log_info(&format!(
+            "Hinweis: Parallel laufende RGB-Prozesse erkannt ({}) – diese können GPU/RAM-Farben überschreiben, bis sie beendet sind.",
+            conflicts.join(", ")
+        ));
+    }
+    let com = ComSession::new()?;
+    let ram_devices = com.enumerate_devices()?;
+    if ram_devices.is_empty() {
+        logging::log_info("Keine ENE DRAM RGB-Geräte gefunden.");
+    }
+
+    let total_ram_leds: usize = ram_devices.iter().map(|d| d.led_count()).sum();
+    let ram_effects: Vec<u32> = ram_devices
+        .iter()
+        .map(|d| {
+            effect_override.unwrap_or_else(|| {
+                d.capability
+                    .as_ref()
+                    .map(|c| c.pick_direct_effect_id())
+                    .unwrap_or(0)
+            })
+        })
+        .collect();
+
+    logging::log_info(&format!(
+        "ENE DRAM HAL bereit: {} Gerät(e), {} LEDs gesamt.",
+        ram_devices.len(),
+        total_ram_leds
+    ));
+
+    let initial_settings = read_settings(&shared);
+    let gpu_writer = init_msi_gpus(&shared, initial_settings.gpu_fps);
+    let mut last_gpu_fps = initial_settings.gpu_fps;
+    if ram_devices.is_empty() && gpu_writer.is_none() {
+        return Err("Weder ENE DRAM RGB-Geräte noch eine MSI V2 GPU gefunden".to_string());
+    }
+
+    if let Some(filter) = initial_device_filter {
+        if let Ok(mut s) = shared.settings.lock() {
+            s.device_filter = Some(filter);
+        }
+    }
+
+    let mut client = IcueClient::load(sdk_dll)?;
+    let mut last_ram_frame: Option<Vec<(u8, u8, u8)>> = None;
+    let mut last_gpu_color: Option<(u8, u8, u8)> = None;
+    let mut ram_is_off = false;
+    let mut gpu_is_off = false;
+    let mut rainbow_detector = RainbowDetector::new();
+
+    if initial_settings.off_when_disabled {
+        if !initial_settings.sync_ram {
+            apply_ram_off(&ram_devices, &ram_effects, &mut last_ram_frame, &mut ram_is_off);
+        }
+        if !initial_settings.sync_gpu {
+            apply_gpu_off(gpu_writer.as_ref(), &mut last_gpu_color, &mut gpu_is_off, false);
+        }
+    }
+
+    while shared.running.load(Ordering::Relaxed) {
+        shared.set_status("Verbinde mit iCUE...");
+        let (state, _) = client.connect(Duration::from_secs(3))?;
+        if state != CorsairSessionState::Connected {
+            let cur = read_settings(&shared);
+            if cur.off_when_disabled {
+                if !ram_is_off {
+                    apply_ram_off(&ram_devices, &ram_effects, &mut last_ram_frame, &mut ram_is_off);
+                }
+                if !gpu_is_off {
+                    apply_gpu_off(gpu_writer.as_ref(), &mut last_gpu_color, &mut gpu_is_off, false);
+                }
+            }
+            rainbow_detector.reset();
+            let msg = format!("Warte auf iCUE ({})", state.describe());
+            shared.set_status(&msg);
+            logging::log_info(&msg);
+            for _ in 0..25 {
+                if !shared.running.load(Ordering::Relaxed) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            continue;
+        }
+
+        let devices = client.list_devices()?;
+        shared.set_available_devices(
+            devices
+                .iter()
+                .filter(|d| d.led_count > 0)
+                .map(|d| (d.model.clone(), d.led_count))
+                .collect(),
+        );
+
+        let desired_filter = shared
+            .settings
+            .lock()
+            .ok()
+            .and_then(|s| s.device_filter.clone());
+
+        let Some(src) = pick_source_device(&devices, desired_filter.as_deref()) else {
+            shared.set_status("Kein Corsair-RGB-Gerät in iCUE gefunden");
+            thread::sleep(Duration::from_secs(2));
+            continue;
+        };
+
+        let positions = client.get_led_positions_sorted(&src)?;
+        let led_ids: Vec<u32> = positions.iter().map(|p| p.id).collect();
+        if led_ids.is_empty() {
+            shared.set_status(format!("Gerät '{}' hat keine lesbaren LEDs", src.model));
+            thread::sleep(Duration::from_secs(2));
+            continue;
+        }
+
+        shared.set_active_device(&src.model);
+        logging::log_info(&format!(
+            "Verbunden mit iCUE-Quellgerät '{}' ({}, {} LEDs).",
+            src.model,
+            src.type_name(),
+            led_ids.len()
+        ));
+        shared.set_status(format!("Sync: {}", src.model));
+        last_ram_frame = None;
+        last_gpu_color = None;
+        rainbow_detector.reset();
+        let mut active_hw_effect: Option<(GpuHardwareEffect, GpuEffectSpeed, u8, bool)> = None;
+        let mut device_list_tick = 0u32;
+
+        while shared.running.load(Ordering::Relaxed) {
+            if client.current_state() != CorsairSessionState::Connected {
+                break;
+            }
+            if shared.take_device_switch_requested() {
+                logging::log_info("Quellgerät im Tray umgeschaltet – verbinde neu...");
+                rainbow_detector.reset();
+                break;
+            }
+            if shared.take_force_refresh() {
+                logging::log_info("System-Wake/Refresh erkannt – sende aktuellen RGB-Frame erneut.");
+                last_ram_frame = None;
+                last_gpu_color = None;
+                ram_is_off = false;
+                gpu_is_off = false;
+                rainbow_detector.reset();
+                active_hw_effect = None;
+                if let Some(writer) = &gpu_writer {
+                    writer.request_reinit();
+                }
+            }
+
+            let settings = read_settings(&shared);
+
+            if shared.take_save_gpu_off_requested() {
+                if let Some(writer) = &gpu_writer {
+                    writer.save_off_to_flash();
+                    last_gpu_color = None;
+                    active_hw_effect = None;
+                    if settings.sync_gpu && !shared.paused.load(Ordering::Relaxed) {
+                        writer.request_reinit();
+                    } else {
+                        gpu_is_off = true;
+                    }
+                }
+            }
+
+            if settings.gpu_fps != last_gpu_fps {
+                if let Some(writer) = &gpu_writer {
+                    writer.set_fps(settings.gpu_fps);
+                }
+                last_gpu_fps = settings.gpu_fps;
+            }
+
+            // Periodically refresh available devices list (~every 5s)
+            device_list_tick = device_list_tick.wrapping_add(1);
+            if device_list_tick % (settings.fps.max(1) * 5) == 0 {
+                if let Ok(devs) = client.list_devices() {
+                    shared.set_available_devices(
+                        devs.into_iter()
+                            .filter(|d| d.led_count > 0)
+                            .map(|d| (d.model, d.led_count))
+                            .collect(),
+                    );
+                }
+            }
+
+            let frame_period = Duration::from_secs_f64(1.0 / settings.fps.clamp(1, 60) as f64);
+            let tick_start = Instant::now();
+
+            let paused = shared.paused.load(Ordering::Relaxed);
+            let ram_action = decide_target_action(
+                settings.sync_ram && !ram_devices.is_empty() && total_ram_leds > 0,
+                paused,
+                settings.off_when_disabled,
+                ram_is_off,
+            );
+            let gpu_action = decide_target_action(
+                settings.sync_gpu && gpu_writer.is_some(),
+                paused,
+                settings.off_when_disabled,
+                gpu_is_off,
+            );
+
+            if ram_action == TargetAction::TurnOff {
+                apply_ram_off(&ram_devices, &ram_effects, &mut last_ram_frame, &mut ram_is_off);
+            }
+            if gpu_action == TargetAction::TurnOff {
+                apply_gpu_off(gpu_writer.as_ref(), &mut last_gpu_color, &mut gpu_is_off, false);
+                active_hw_effect = None;
+                rainbow_detector.reset();
+            }
+
+            if ram_action == TargetAction::Sync || gpu_action == TargetAction::Sync {
+                match client.get_led_colors(&src, &led_ids) {
+                    Ok(src_colors) => {
+                        if ram_action == TargetAction::Sync {
+                            let mapped = map_colors(
+                                &src_colors,
+                                total_ram_leds,
+                                settings.mode,
+                                settings.brightness,
+                            );
+                            if should_send(last_ram_frame.as_deref(), &mapped) {
+                                let mut offset = 0usize;
+                                for (dev, &eff_id) in ram_devices.iter().zip(ram_effects.iter()) {
+                                    let cnt = dev.led_count();
+                                    if let Err(e) =
+                                        dev.set_colors(eff_id, &mapped[offset..offset + cnt])
+                                    {
+                                        logging::log_error(&format!(
+                                            "RAM-Write-Fehler (DIMM {}): {e}",
+                                            dev.index
+                                        ));
+                                    }
+                                    offset += cnt;
+                                }
+                                last_ram_frame = Some(mapped);
+                            }
+                            ram_is_off = false;
+                        }
+
+                        if gpu_action == TargetAction::Sync {
+                            if let Some(writer) = &gpu_writer {
+                                let det = src_colors
+                                    .first()
+                                    .map(|&raw| rainbow_detector.observe(tick_start, raw))
+                                    .unwrap_or(RainbowState::Inactive);
+                                let (det_speed, det_rev) = match det {
+                                    RainbowState::Active {
+                                        speed,
+                                        reverse_direction,
+                                    } => (Some(speed), reverse_direction),
+                                    RainbowState::Inactive => (None, false),
+                                };
+                                let hw_bright = quantize_hw_brightness(settings.brightness);
+                                let desired_hw = if hw_bright == 0 {
+                                    None
+                                } else {
+                                    match settings.gpu_mode {
+                                        GpuSyncMode::HardwareRainbow => Some((
+                                            GpuHardwareEffect::Rainbow,
+                                            pick_hw_speed(settings.gpu_speed, det_speed),
+                                            hw_bright,
+                                            det_rev,
+                                        )),
+                                        GpuSyncMode::HardwareMagic => Some((
+                                            GpuHardwareEffect::Magic,
+                                            pick_hw_speed(settings.gpu_speed, det_speed),
+                                            hw_bright,
+                                            false,
+                                        )),
+                                        GpuSyncMode::Auto => {
+                                            if let RainbowState::Active {
+                                                speed,
+                                                reverse_direction,
+                                            } = det
+                                            {
+                                                Some((
+                                                    GpuHardwareEffect::Rainbow,
+                                                    pick_hw_speed(settings.gpu_speed, Some(speed)),
+                                                    hw_bright,
+                                                    reverse_direction,
+                                                ))
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                        GpuSyncMode::Live => None,
+                                    }
+                                };
+
+                                if let Some(hw) = desired_hw {
+                                    if active_hw_effect != Some(hw) {
+                                        writer.send_hardware_effect(hw.0, hw.1, hw.2, hw.3);
+                                        active_hw_effect = Some(hw);
+                                        last_gpu_color = None;
+                                        gpu_is_off = false;
+                                        logging::log_info(&format!(
+                                            "MSI GPU Hardware-Modus aktiviert: {:?}, Tempo={}, Helligkeit={}% (flüssiger MCU-Modus)",
+                                            hw.0,
+                                            hw.1.label(),
+                                            hw.2
+                                        ));
+                                    }
+                                } else {
+                                    if active_hw_effect.is_some() || gpu_is_off {
+                                        if active_hw_effect.is_some() {
+                                            logging::log_info(
+                                                "MSI GPU wechselt zurück zu Live-Static-Sync.",
+                                            );
+                                        }
+                                        active_hw_effect = None;
+                                        last_gpu_color = None;
+                                        writer.request_reinit();
+                                        gpu_is_off = false;
+                                    }
+                                    if let Some(&gpu_rgb) = map_colors(
+                                        &src_colors,
+                                        1,
+                                        MappingMode::Average,
+                                        settings.brightness,
+                                    )
+                                    .first()
+                                    {
+                                        if gpu_color_changed(
+                                            last_gpu_color,
+                                            gpu_rgb,
+                                            GPU_DEADBAND_THRESHOLD,
+                                        ) {
+                                            writer.send(gpu_rgb);
+                                            last_gpu_color = Some(gpu_rgb);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(CorsairError::NotConnected) | Err(CorsairError::DeviceNotFound) => {
+                        break;
+                    }
+                    Err(e) => {
+                        logging::log_error(&format!("iCUE-Lesefehler: {}", e.describe()));
+                        thread::sleep(Duration::from_millis(500));
+                    }
+                }
+            }
+
+            let elapsed = tick_start.elapsed();
+            if elapsed < frame_period {
+                thread::sleep(frame_period - elapsed);
+            }
+        }
+    }
+
+    if read_settings(&shared).off_when_disabled {
+        apply_ram_off(&ram_devices, &ram_effects, &mut last_ram_frame, &mut ram_is_off);
+        apply_gpu_off(gpu_writer.as_ref(), &mut last_gpu_color, &mut gpu_is_off, true);
+    }
+
+    Ok(())
+}
+
+/// Persists tray-changed settings into `config.toml` if a writable config path is available.
+pub fn persist_settings(config_path: &Path, settings: &SyncRuntimeSettings) {
+    let mut cfg = BridgeConfig::load_or_default(config_path);
+    cfg.device = settings.device_filter.clone();
+    cfg.mode = settings.mode;
+    cfg.brightness = settings.brightness;
+    cfg.fps = settings.fps;
+    cfg.gpu_fps = settings.gpu_fps;
+    cfg.gpu_mode = settings.gpu_mode;
+    cfg.gpu_speed = settings.gpu_speed;
+    cfg.sync_ram = settings.sync_ram;
+    cfg.sync_gpu = settings.sync_gpu;
+    cfg.off_when_disabled = settings.off_when_disabled;
+    if let Err(e) = cfg.save(config_path) {
+        logging::log_error(&format!("Konnte Konfiguration nicht speichern: {e}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::icue_sdk::CORSAIR_STRING_SIZE_M;
+
+    fn make_dev(model: &str, leds: usize) -> IcueDevice {
+        IcueDevice {
+            device_type: 0x0020,
+            id_raw: [0; CORSAIR_STRING_SIZE_M],
+            id: format!("id-{model}"),
+            serial: String::new(),
+            model: model.to_string(),
+            led_count: leds,
+            channel_count: 1,
+        }
+    }
+
+    #[test]
+    fn pick_source_device_prefers_highest_led_count_when_unfiltered() {
+        let devs = vec![
+            make_dev("H115i PRO", 1),
+            make_dev("Commander CORE XT", 40),
+            make_dev("Dummy", 0),
+        ];
+        let picked = pick_source_device(&devs, None).unwrap();
+        assert_eq!(picked.model, "Commander CORE XT");
+    }
+
+    #[test]
+    fn pick_source_device_respects_substring_filter() {
+        let devs = vec![make_dev("H115i PRO", 1), make_dev("Commander CORE XT", 40)];
+        let picked = pick_source_device(&devs, Some("h115")).unwrap();
+        assert_eq!(picked.model, "H115i PRO");
+    }
+
+    #[test]
+    fn gpu_deadband_suppresses_tiny_jitter_but_passes_boundaries() {
+        assert!(gpu_color_changed(None, (10, 20, 30), 3));
+        assert!(!gpu_color_changed(Some((10, 20, 30)), (10, 20, 30), 3));
+        assert!(!gpu_color_changed(Some((10, 20, 30)), (11, 21, 32), 3));
+        assert!(gpu_color_changed(Some((10, 20, 30)), (13, 20, 30), 3));
+        assert!(gpu_color_changed(Some((1, 2, 2)), (0, 0, 0), 3));
+        assert!(gpu_color_changed(Some((254, 254, 255)), (255, 255, 255), 3));
+
+        assert!(!gpu_color_changed(Some((10, 20, 30)), (10, 20, 30), 1));
+        assert!(gpu_color_changed(Some((10, 20, 30)), (11, 20, 30), 1));
+    }
+
+    #[test]
+    fn gpu_interval_from_fps_clamps_and_computes_ms() {
+        assert_eq!(gpu_interval_from_fps(0), Duration::from_millis(1000));
+        assert_eq!(gpu_interval_from_fps(5), Duration::from_millis(200));
+        assert_eq!(gpu_interval_from_fps(7), Duration::from_millis(142));
+        assert_eq!(gpu_interval_from_fps(10), Duration::from_millis(100));
+        assert_eq!(gpu_interval_from_fps(15), Duration::from_millis(66));
+        assert_eq!(gpu_interval_from_fps(60), Duration::from_millis(33));
+    }
+
+    #[test]
+    fn decide_target_action_turns_off_once_when_disabled() {
+        assert_eq!(
+            decide_target_action(true, false, true, false),
+            TargetAction::Sync
+        );
+        assert_eq!(
+            decide_target_action(false, false, true, false),
+            TargetAction::TurnOff
+        );
+        assert_eq!(
+            decide_target_action(false, false, true, true),
+            TargetAction::Idle
+        );
+        assert_eq!(
+            decide_target_action(true, true, true, false),
+            TargetAction::TurnOff
+        );
+        assert_eq!(
+            decide_target_action(false, false, false, false),
+            TargetAction::Idle
+        );
+    }
+
+    fn hsv_to_rgb_test(h_deg: f32, s: f32, v: f32) -> (u8, u8, u8) {
+        let c = v * s;
+        let x = c * (1.0 - (((h_deg / 60.0).rem_euclid(2.0)) - 1.0).abs());
+        let m = v - c;
+        let (r1, g1, b1) = match (h_deg.rem_euclid(360.0) / 60.0) as u32 {
+            0 => (c, x, 0.0),
+            1 => (x, c, 0.0),
+            2 => (0.0, c, x),
+            3 => (0.0, x, c),
+            4 => (x, 0.0, c),
+            _ => (c, 0.0, x),
+        };
+        (
+            ((r1 + m) * 255.0).round() as u8,
+            ((g1 + m) * 255.0).round() as u8,
+            ((b1 + m) * 255.0).round() as u8,
+        )
+    }
+
+    #[test]
+    fn rgb_to_hsv_identifies_primaries() {
+        let (hr, sr, vr) = rgb_to_hsv(255, 0, 0);
+        assert!(hr.abs() < 1.0 && sr > 0.99 && vr > 0.99);
+        let (hg, _, _) = rgb_to_hsv(0, 255, 0);
+        assert!((hg - 120.0).abs() < 1.0);
+        let (hb, _, _) = rgb_to_hsv(0, 0, 255);
+        assert!((hb - 240.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn rainbow_detector_activates_on_hue_sweep_and_exits_on_static_or_black() {
+        let mut det = RainbowDetector::new();
+        let t0 = Instant::now();
+        let mut last_state = RainbowState::Inactive;
+        // 45 deg/sec sweep over 1.2s at 15 Hz -> Mid speed
+        for i in 0..18 {
+            let t = t0 + Duration::from_millis(i * 67);
+            let hue = (i as f32 * 3.0).rem_euclid(360.0);
+            last_state = det.observe(t, hsv_to_rgb_test(hue, 1.0, 1.0));
+        }
+        assert_eq!(
+            last_state,
+            RainbowState::Active {
+                speed: GpuEffectSpeed::Mid,
+                reverse_direction: false,
+            }
+        );
+
+        // Hold static color for >0.9s -> returns to Inactive
+        let t_hold = t0 + Duration::from_millis(18 * 67);
+        for i in 0..16 {
+            let t = t_hold + Duration::from_millis(i * 67);
+            last_state = det.observe(t, (0, 128, 255));
+        }
+        assert_eq!(last_state, RainbowState::Inactive);
+
+        // Fresh sweep, then black exit
+        det.reset();
+        for i in 0..18 {
+            let t = t0 + Duration::from_millis(i * 67);
+            let hue = (360.0 - i as f32 * 6.5).rem_euclid(360.0);
+            last_state = det.observe(t, hsv_to_rgb_test(hue, 1.0, 1.0));
+        }
+        assert_eq!(
+            last_state,
+            RainbowState::Active {
+                speed: GpuEffectSpeed::Fast,
+                reverse_direction: true,
+            }
+        );
+        let tb = t0 + Duration::from_millis(18 * 67);
+        det.observe(tb, (0, 0, 0));
+        last_state = det.observe(tb + Duration::from_millis(100), (0, 0, 0));
+        assert_eq!(last_state, RainbowState::Inactive);
+    }
+}
