@@ -2,7 +2,7 @@ use crate::aac_hal::ComSession;
 use crate::config::{BridgeConfig, GpuSpeedSetting, GpuSyncMode};
 use crate::icue_sdk::{CorsairError, CorsairSessionState, IcueClient, IcueDevice};
 use crate::logging;
-use crate::mapper::{map_colors, should_send, MappingMode};
+use crate::mapper::{map_colors, render_rainbow_bar, should_send, MappingMode};
 use crate::msi_gpu::{
     quantize_hw_brightness, GpuEffectSpeed, GpuHardwareEffect, MsiGpuDevice, NvApiSession,
 };
@@ -802,6 +802,8 @@ pub fn run_sync_worker(
         last_gpu_color = None;
         rainbow_detector.reset();
         let mut active_hw_effect: Option<(GpuHardwareEffect, GpuEffectSpeed, u8, bool)> = None;
+        let mut ram_rainbow_phase_deg: f32 = 0.0;
+        let mut last_ram_tick = Instant::now();
         let mut device_list_tick = 0u32;
 
         while shared.running.load(Ordering::Relaxed) {
@@ -890,13 +892,55 @@ pub fn run_sync_worker(
             if ram_action == TargetAction::Sync || gpu_action == TargetAction::Sync {
                 match client.get_led_colors(&src, &led_ids) {
                     Ok(src_colors) => {
+                        let rainbow_state = src_colors
+                            .first()
+                            .map(|&raw| rainbow_detector.observe(tick_start, raw))
+                            .unwrap_or(RainbowState::Inactive);
+
                         if ram_action == TargetAction::Sync {
-                            let mapped = map_colors(
-                                &src_colors,
-                                total_ram_leds,
-                                settings.mode,
-                                settings.brightness,
-                            );
+                            let dt_secs = tick_start
+                                .saturating_duration_since(last_ram_tick)
+                                .as_secs_f32()
+                                .clamp(0.0, 0.25);
+                            last_ram_tick = tick_start;
+
+                            let mapped = if settings.mode == MappingMode::RainbowBar {
+                                if settings.brightness == 0
+                                    || src_colors.iter().all(|&c| c == (0, 0, 0))
+                                {
+                                    vec![(0, 0, 0); total_ram_leds]
+                                } else {
+                                    let base_hue = if matches!(rainbow_state, RainbowState::Active { .. }) {
+                                        let (h, _, _) = src_colors
+                                            .first()
+                                            .map(|&(r, g, b)| rgb_to_hsv(r, g, b))
+                                            .unwrap_or((ram_rainbow_phase_deg, 1.0, 1.0));
+                                        ram_rainbow_phase_deg = h;
+                                        h
+                                    } else {
+                                        ram_rainbow_phase_deg =
+                                            (ram_rainbow_phase_deg + dt_secs * 90.0).rem_euclid(360.0);
+                                        ram_rainbow_phase_deg
+                                    };
+                                    let mut frame = Vec::with_capacity(total_ram_leds);
+                                    for dev in &ram_devices {
+                                        frame.extend(render_rainbow_bar(
+                                            dev.led_count(),
+                                            base_hue,
+                                            settings.brightness,
+                                        ));
+                                    }
+                                    frame
+                                }
+                            } else {
+                                map_colors(
+                                    &src_colors,
+                                    total_ram_leds,
+                                    settings.mode,
+                                    settings.brightness,
+                                )
+                            };
+
                             if should_send(last_ram_frame.as_deref(), &mapped) {
                                 let mut offset = 0usize;
                                 for (dev, &eff_id) in ram_devices.iter().zip(ram_effects.iter()) {
@@ -918,11 +962,7 @@ pub fn run_sync_worker(
 
                         if gpu_action == TargetAction::Sync {
                             if let Some(writer) = &gpu_writer {
-                                let det = src_colors
-                                    .first()
-                                    .map(|&raw| rainbow_detector.observe(tick_start, raw))
-                                    .unwrap_or(RainbowState::Inactive);
-                                let (det_speed, det_rev) = match det {
+                                let (det_speed, det_rev) = match rainbow_state {
                                     RainbowState::Active {
                                         speed,
                                         reverse_direction,
@@ -950,7 +990,7 @@ pub fn run_sync_worker(
                                             if let RainbowState::Active {
                                                 speed,
                                                 reverse_direction,
-                                            } = det
+                                            } = rainbow_state
                                             {
                                                 Some((
                                                     GpuHardwareEffect::Rainbow,

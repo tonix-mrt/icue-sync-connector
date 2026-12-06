@@ -2,12 +2,13 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum MappingMode {
     #[default]
     Gradient,
     Average,
     Mirror,
+    RainbowBar,
 }
 
 impl MappingMode {
@@ -16,8 +17,68 @@ impl MappingMode {
             Self::Gradient => "Gradient",
             Self::Average => "Durchschnitt",
             Self::Mirror => "Mirror (1:1)",
+            Self::RainbowBar => "Regenbogen-Laufleiste",
         }
     }
+}
+
+/// Converts HSV (`h_deg` in `0..360`, `s` and `v` in `0..=1`) to 8-bit RGB.
+pub fn hsv_to_rgb(h_deg: f32, s: f32, v: f32) -> (u8, u8, u8) {
+    let h = h_deg.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - (((h / 60.0).rem_euclid(2.0)) - 1.0).abs());
+    let m = v - c;
+    let (r1, g1, b1) = match (h / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    (
+        ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+fn rgb_hue_deg(r: u8, g: u8, b: u8) -> f32 {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+    if delta <= 1e-6 {
+        0.0
+    } else if (max - rf).abs() < 1e-6 {
+        60.0 * (((gf - bf) / delta).rem_euclid(6.0))
+    } else if (max - gf).abs() < 1e-6 {
+        60.0 * (((bf - rf) / delta) + 2.0)
+    } else {
+        60.0 * (((rf - gf) / delta) + 4.0)
+    }
+}
+
+/// Renders a full-spectrum rainbow marquee bar across `led_count` LEDs at `base_hue_deg`.
+pub fn render_rainbow_bar(
+    led_count: usize,
+    base_hue_deg: f32,
+    brightness_pct: u8,
+) -> Vec<(u8, u8, u8)> {
+    if led_count == 0 {
+        return Vec::new();
+    }
+    let step = 360.0 / led_count as f32;
+    (0..led_count)
+        .map(|i| {
+            let hue = (base_hue_deg - i as f32 * step).rem_euclid(360.0);
+            scale_brightness(hsv_to_rgb(hue, 1.0, 1.0), brightness_pct)
+        })
+        .collect()
 }
 
 #[inline]
@@ -87,6 +148,13 @@ pub fn map_colors(
                     })
                     .collect()
             }
+        }
+        MappingMode::RainbowBar => {
+            if source.iter().all(|&c| c == (0, 0, 0)) {
+                return vec![(0, 0, 0); target_len];
+            }
+            let base_hue = rgb_hue_deg(source[0].0, source[0].1, source[0].2);
+            return render_rainbow_bar(target_len, base_hue, brightness_pct);
         }
     };
 
@@ -191,5 +259,40 @@ mod tests {
             parse_hex_colors("FF0000,00FF00", 3).unwrap(),
             vec![(255, 0, 0), (128, 128, 0), (0, 255, 0)]
         );
+    }
+
+    #[test]
+    fn rainbow_bar_spans_full_spectrum_and_scrolls_forward() {
+        let bar0 = render_rainbow_bar(8, 0.0, 100);
+        assert_eq!(bar0.len(), 8);
+        assert_eq!(bar0[0], (255, 0, 0));
+        // Shifting base_hue by +45 deg advances LED 0's color into LED 1
+        let bar1 = render_rainbow_bar(8, 45.0, 100);
+        assert_eq!(bar1[1], bar0[0]);
+        assert_eq!(bar1[2], bar0[1]);
+        assert_ne!(bar0[0], bar0[4]);
+
+        let half = render_rainbow_bar(8, 0.0, 50);
+        assert_eq!(half[0], (127, 0, 0));
+        let off = render_rainbow_bar(8, 0.0, 0);
+        assert_eq!(off, vec![(0, 0, 0); 8]);
+    }
+
+    #[test]
+    fn mapping_mode_kebab_case_compat() {
+        #[derive(Serialize, Deserialize, PartialEq, Debug)]
+        struct Wrap {
+            mode: MappingMode,
+        }
+        for (txt, expected) in [
+            ("mode = \"gradient\"\n", MappingMode::Gradient),
+            ("mode = \"average\"\n", MappingMode::Average),
+            ("mode = \"mirror\"\n", MappingMode::Mirror),
+            ("mode = \"rainbow-bar\"\n", MappingMode::RainbowBar),
+        ] {
+            let parsed: Wrap = toml::from_str(txt).unwrap();
+            assert_eq!(parsed.mode, expected);
+            assert_eq!(toml::to_string(&parsed).unwrap(), txt);
+        }
     }
 }

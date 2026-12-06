@@ -4,7 +4,7 @@
 # Teilstring des Corsair-Quellgeräts (leer lassen = Gerät mit den meisten LEDs)
 # device = "Commander CORE XT"
 
-# Zuordnungsmodus für RAM: "gradient", "average" oder "mirror"
+# Zuordnungsmodus für RAM: "gradient", "average", "mirror" oder "rainbow-bar"
 mode = "gradient"
 
 # Bildrate für RAM in Hz (1..=60; 15-20 Hz ist optimal für SMBus)

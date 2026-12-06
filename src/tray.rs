@@ -167,6 +167,7 @@ const CMD_TOGGLE_AUTOSTART: usize = 1005;
 const CMD_MODE_GRADIENT: usize = 1010;
 const CMD_MODE_AVERAGE: usize = 1011;
 const CMD_MODE_MIRROR: usize = 1012;
+const CMD_MODE_RAINBOW_BAR: usize = 1013;
 const CMD_BRIGHT_100: usize = 1020;
 const CMD_BRIGHT_75: usize = 1021;
 const CMD_BRIGHT_50: usize = 1022;
@@ -471,6 +472,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     CMD_MODE_GRADIENT => changed = set_mode(shared, MappingMode::Gradient),
                     CMD_MODE_AVERAGE => changed = set_mode(shared, MappingMode::Average),
                     CMD_MODE_MIRROR => changed = set_mode(shared, MappingMode::Mirror),
+                    CMD_MODE_RAINBOW_BAR => changed = set_mode(shared, MappingMode::RainbowBar),
                     CMD_BRIGHT_100 => changed = set_brightness(shared, 100),
                     CMD_BRIGHT_75 => changed = set_brightness(shared, 75),
                     CMD_BRIGHT_50 => changed = set_brightness(shared, 50),
@@ -540,6 +542,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 fn set_mode(shared: &SharedSyncState, mode: MappingMode) -> bool {
     if let Ok(mut s) = shared.settings.lock() {
         s.mode = mode;
+        shared.force_refresh.store(true, Ordering::Release);
+        logging::log_info(&format!("RAM-Modus im Tray auf '{}' gestellt.", mode.label()));
         return true;
     }
     false
@@ -729,6 +733,11 @@ unsafe fn show_context_menu(hwnd: HWND) {
             (MappingMode::Gradient, CMD_MODE_GRADIENT, "Gradient"),
             (MappingMode::Average, CMD_MODE_AVERAGE, "Durchschnitt"),
             (MappingMode::Mirror, CMD_MODE_MIRROR, "Mirror (1:1)"),
+            (
+                MappingMode::RainbowBar,
+                CMD_MODE_RAINBOW_BAR,
+                "Regenbogen-Laufleiste",
+            ),
         ] {
             let lbl = to_wide(text);
             AppendMenuW(ram_submenu, mode_flag(m), cmd, lbl.as_ptr());

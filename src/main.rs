@@ -112,7 +112,7 @@ enum Commands {
         /// Teilstring des Corsair-Quellgeräts (z. B. "Commander" oder "K70"); Standard: Gerät mit meisten LEDs
         #[arg(long)]
         device: Option<String>,
-        /// Zuordnungsmodus (gradient, average, mirror)
+        /// Zuordnungsmodus für RAM (gradient, average, mirror, rainbow-bar)
         #[arg(long, value_enum)]
         mode: Option<MappingMode>,
         /// Ziel-Bildrate in Hz (1..=60)
