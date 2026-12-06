@@ -82,6 +82,9 @@ pub struct BridgeConfig {
     /// Enable syncing to G.SKILL Trident Z5 RAM.
     #[serde(default = "default_true")]
     pub sync_ram: bool,
+    /// Keep left and right RAM DIMMs synchronized with the exact same pattern/phase.
+    #[serde(default = "default_true")]
+    pub ram_sync_dimms: bool,
     /// Enable syncing to MSI RTX GPU via NVAPI I2C.
     #[serde(default = "default_true")]
     pub sync_gpu: bool,
@@ -103,6 +106,7 @@ impl Default for BridgeConfig {
             effect_id: None,
             sdk_dll: None,
             sync_ram: true,
+            ram_sync_dimms: true,
             sync_gpu: true,
             off_when_disabled: true,
         }
@@ -170,6 +174,7 @@ mod tests {
             effect_id: Some(0),
             sdk_dll: None,
             sync_ram: true,
+            ram_sync_dimms: false,
             sync_gpu: false,
             off_when_disabled: false,
         };
@@ -183,6 +188,7 @@ mod tests {
         let legacy = "mode = \"gradient\"\nfps = 15\nbrightness = 100\n";
         let parsed: BridgeConfig = toml::from_str(legacy).unwrap();
         assert!(parsed.sync_ram);
+        assert!(parsed.ram_sync_dimms);
         assert!(parsed.sync_gpu);
         assert!(parsed.off_when_disabled);
         assert_eq!(parsed.gpu_fps, 7);

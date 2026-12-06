@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 const APP_NAME: &str = "iCue Sync Connector";
-const APP_VERSION: &str = "1.2.1";
+const APP_VERSION: &str = "1.2.2";
 const PUBLISHER: &str = "Antonio Martorana";
 
 const TRAY_EXE_NAME: &str = "icue-sync-connector-tray.exe";
@@ -36,6 +36,7 @@ gpu_mode = \"auto\"
 gpu_speed = \"auto\"
 brightness = 100
 sync_ram = true
+ram_sync_dimms = true
 sync_gpu = true
 off_when_disabled = true
 ";

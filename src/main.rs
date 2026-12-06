@@ -139,6 +139,9 @@ enum Commands {
         /// RAM-Synchronisation deaktivieren (nur GPU)
         #[arg(long)]
         no_ram: bool,
+        /// RAM-DIMMs nicht synchronisieren (Effekt stattdessen durchgehend über alle Module spannen)
+        #[arg(long)]
+        no_ram_sync_dimms: bool,
         /// GPU-Synchronisation deaktivieren (nur RAM)
         #[arg(long)]
         no_gpu: bool,
@@ -199,6 +202,7 @@ fn main() {
             effect,
             sdk_dll,
             no_ram,
+            no_ram_sync_dimms,
             no_gpu,
             keep_on_when_disabled,
             tray,
@@ -214,6 +218,11 @@ fn main() {
             effect.or(cfg.effect_id),
             sdk_dll.or(cfg.sdk_dll),
             if no_ram { false } else { cfg.sync_ram },
+            if no_ram_sync_dimms {
+                false
+            } else {
+                cfg.ram_sync_dimms
+            },
             if no_gpu { false } else { cfg.sync_gpu },
             if keep_on_when_disabled {
                 false
@@ -241,6 +250,7 @@ fn main() {
             cfg.effect_id,
             cfg.sdk_dll,
             cfg.sync_ram,
+            cfg.ram_sync_dimms,
             cfg.sync_gpu,
             cfg.off_when_disabled,
             true,
@@ -582,6 +592,7 @@ fn cmd_sync(
     effect_override: Option<u32>,
     sdk_dll: Option<PathBuf>,
     sync_ram: bool,
+    ram_sync_dimms: bool,
     sync_gpu: bool,
     off_when_disabled: bool,
     use_tray: bool,
@@ -605,6 +616,7 @@ fn cmd_sync(
         gpu_mode,
         gpu_speed,
         sync_ram,
+        ram_sync_dimms,
         sync_gpu,
         off_when_disabled,
         config_path,

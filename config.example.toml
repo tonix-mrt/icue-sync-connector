@@ -26,6 +26,9 @@ brightness = 100
 sync_ram = true
 sync_gpu = true
 
+# Linken und rechten RAM-LED-Streifen synchron halten (gleiches Muster & Hardware-Phase)
+ram_sync_dimms = true
+
 # Bei deaktiviertem/pausiertem Sync LEDs automatisch ausschalten
 off_when_disabled = true
 

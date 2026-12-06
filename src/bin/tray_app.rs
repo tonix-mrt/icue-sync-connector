@@ -28,9 +28,10 @@ fn main() {
     let cfg_path = BridgeConfig::default_path();
     let cfg = BridgeConfig::load_or_default(&cfg_path);
     logging::log_info(&format!(
-        "iCue Sync Connector gestartet (Config={}, Modus={}, {} FPS, GPU={} Hz, GPU-Modus={}, Helligkeit={}%, Aus-bei-Deaktivierung={}).",
+        "iCue Sync Connector gestartet (Config={}, Modus={}, DIMMs-Synchron={}, {} FPS, GPU={} Hz, GPU-Modus={}, Helligkeit={}%, Aus-bei-Deaktivierung={}).",
         cfg_path.display(),
         cfg.mode.label(),
+        if cfg.ram_sync_dimms { "an" } else { "aus" },
         cfg.fps.clamp(1, 60),
         cfg.gpu_fps.clamp(1, 30),
         cfg.gpu_mode.label(),
@@ -47,6 +48,7 @@ fn main() {
         cfg.gpu_mode,
         cfg.gpu_speed,
         cfg.sync_ram,
+        cfg.ram_sync_dimms,
         cfg.sync_gpu,
         cfg.off_when_disabled,
         cfg_path,

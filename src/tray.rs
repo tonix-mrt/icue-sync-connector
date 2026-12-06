@@ -33,6 +33,7 @@ pub struct SyncRuntimeSettings {
     pub gpu_mode: GpuSyncMode,
     pub gpu_speed: GpuSpeedSetting,
     pub sync_ram: bool,
+    pub ram_sync_dimms: bool,
     pub sync_gpu: bool,
     pub off_when_disabled: bool,
 }
@@ -48,6 +49,7 @@ impl SharedSyncState {
         gpu_mode: GpuSyncMode,
         gpu_speed: GpuSpeedSetting,
         sync_ram: bool,
+        ram_sync_dimms: bool,
         sync_gpu: bool,
         off_when_disabled: bool,
         config_path: PathBuf,
@@ -67,6 +69,7 @@ impl SharedSyncState {
                 gpu_mode,
                 gpu_speed,
                 sync_ram,
+                ram_sync_dimms,
                 sync_gpu,
                 off_when_disabled,
             }),
@@ -164,6 +167,8 @@ const CMD_TOGGLE_RAM: usize = 1002;
 const CMD_TOGGLE_GPU: usize = 1003;
 const CMD_TOGGLE_OFF_WHEN_DISABLED: usize = 1004;
 const CMD_TOGGLE_AUTOSTART: usize = 1005;
+const CMD_TOGGLE_RAM_SYNC_DIMMS: usize = 1006;
+const CMD_RAM_RESYNC_DIMMS: usize = 1007;
 const CMD_MODE_GRADIENT: usize = 1010;
 const CMD_MODE_AVERAGE: usize = 1011;
 const CMD_MODE_MIRROR: usize = 1012;
@@ -430,6 +435,27 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             changed = true;
                         }
                     }
+                    CMD_TOGGLE_RAM_SYNC_DIMMS => {
+                        if let Ok(mut s) = shared.settings.lock() {
+                            s.ram_sync_dimms = !s.ram_sync_dimms;
+                            logging::log_info(&format!(
+                                "RAM DIMM-Synchronisation im Tray auf '{}' gestellt.",
+                                if s.ram_sync_dimms {
+                                    "Synchron (gleiches Muster)"
+                                } else {
+                                    "Durchgehend (kombiniert)"
+                                }
+                            ));
+                            shared.force_refresh.store(true, Ordering::Release);
+                            changed = true;
+                        }
+                    }
+                    CMD_RAM_RESYNC_DIMMS => {
+                        logging::log_info(
+                            "Manuelle RAM-DIMM-Synchronisation im Tray ausgelöst.",
+                        );
+                        shared.force_refresh.store(true, Ordering::Release);
+                    }
                     CMD_TOGGLE_GPU => {
                         if let Ok(mut s) = shared.settings.lock() {
                             s.sync_gpu = !s.sync_gpu;
@@ -616,6 +642,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
         gpu_mode,
         gpu_speed,
         sync_ram,
+        ram_sync_dimms,
         sync_gpu,
         off_when_disabled,
     ) = shared
@@ -630,6 +657,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
                 s.gpu_mode,
                 s.gpu_speed,
                 s.sync_ram,
+                s.ram_sync_dimms,
                 s.sync_gpu,
                 s.off_when_disabled,
             )
@@ -641,6 +669,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
             7,
             GpuSyncMode::Auto,
             GpuSpeedSetting::Auto,
+            true,
             true,
             true,
             true,
@@ -722,6 +751,22 @@ unsafe fn show_context_menu(hwnd: HWND) {
         let ram_flag = MF_STRING | if sync_ram { MF_CHECKED } else { 0 };
         let ram_lbl = to_wide("Sync aktiv");
         AppendMenuW(ram_submenu, ram_flag, CMD_TOGGLE_RAM, ram_lbl.as_ptr());
+
+        let dimm_sync_flag = MF_STRING | if ram_sync_dimms { MF_CHECKED } else { 0 };
+        let dimm_sync_lbl = to_wide("DIMMs synchron (gleiches Muster)");
+        AppendMenuW(
+            ram_submenu,
+            dimm_sync_flag,
+            CMD_TOGGLE_RAM_SYNC_DIMMS,
+            dimm_sync_lbl.as_ptr(),
+        );
+        let resync_lbl = to_wide("DIMMs jetzt synchronisieren");
+        AppendMenuW(
+            ram_submenu,
+            MF_STRING,
+            CMD_RAM_RESYNC_DIMMS,
+            resync_lbl.as_ptr(),
+        );
         AppendMenuW(ram_submenu, MF_SEPARATOR, 0, ptr::null());
 
         let map_hdr = to_wide("Mapping-Modus");
