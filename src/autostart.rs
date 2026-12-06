@@ -259,8 +259,38 @@ fn find_source_dir() -> Result<PathBuf, String> {
     Ok(dir.to_path_buf())
 }
 
-/// Installs binaries + SDK DLL into `%LOCALAPPDATA%\iCue Sync Connector\` and registers HKCU Run autostart.
-pub fn install_and_register(start_now: bool) -> Result<PathBuf, String> {
+pub fn is_autostart_enabled() -> bool {
+    matches!(query_hkcu_autostart(), Ok(Some(_)))
+}
+
+pub fn preferred_tray_exe_path() -> Result<PathBuf, String> {
+    let installed = install_dir().join(TRAY_EXE_NAME);
+    if installed.exists() {
+        return Ok(installed);
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe fehlgeschlagen: {e}"))?;
+    if let Some(dir) = exe.parent() {
+        let sibling = dir.join(TRAY_EXE_NAME);
+        if sibling.exists() {
+            return Ok(sibling);
+        }
+    }
+    Ok(exe)
+}
+
+pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
+    if enabled {
+        let _ = remove_hkcu_run_value(LEGACY_AUTOSTART_VALUE_NAME);
+        let tray_path = preferred_tray_exe_path()?;
+        set_hkcu_autostart(&tray_path)
+    } else {
+        let _ = remove_hkcu_autostart()?;
+        Ok(())
+    }
+}
+
+/// Installs binaries + SDK DLL into `%LOCALAPPDATA%\iCue Sync Connector\` and optionally registers HKCU Run autostart.
+pub fn install_and_register(start_now: bool, enable_autostart: bool) -> Result<PathBuf, String> {
     let src_dir = find_source_dir()?;
     let dst_dir = install_dir();
     fs::create_dir_all(&dst_dir)
@@ -316,7 +346,11 @@ pub fn install_and_register(start_now: bool) -> Result<PathBuf, String> {
     }
 
     let _ = remove_hkcu_run_value(LEGACY_AUTOSTART_VALUE_NAME);
-    set_hkcu_autostart(&tray_dst)?;
+    if enable_autostart {
+        set_hkcu_autostart(&tray_dst)?;
+    } else {
+        let _ = remove_hkcu_run_value(AUTOSTART_VALUE_NAME);
+    }
 
     if start_now {
         start_tray_detached(&tray_dst, &dst_dir)?;

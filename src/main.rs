@@ -54,6 +54,13 @@ enum SetTarget {
     Gpu,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum AutostartAction {
+    On,
+    Off,
+    Status,
+}
+
 #[derive(Parser)]
 #[command(
     name = "icue-sync-connector",
@@ -142,11 +149,20 @@ enum Commands {
         #[arg(long)]
         tray: bool,
     },
-    /// Installiert den Connector nach %LOCALAPPDATA%\iCue Sync Connector und richtet Windows-Autostart ein
+    /// Installiert den Connector nach %LOCALAPPDATA%\iCue Sync Connector und richtet optional Windows-Autostart ein
     Install {
         /// Tray-Connector nach der Installation nicht sofort starten
         #[arg(long)]
         no_start: bool,
+        /// Windows-Autostart bei der Installation nicht aktivieren
+        #[arg(long)]
+        no_autostart: bool,
+    },
+    /// Verwaltet den Windows-Autostart (on, off, status)
+    Autostart {
+        /// Gewünschte Aktion: on, off oder status
+        #[arg(value_enum)]
+        action: AutostartAction,
     },
     /// Entfernt den Windows-Autostart-Eintrag (und stoppt optional laufenden Tray-Connector)
     Uninstall,
@@ -206,7 +222,11 @@ fn main() {
             },
             tray,
         ),
-        Some(Commands::Install { no_start }) => cmd_install(!no_start),
+        Some(Commands::Install {
+            no_start,
+            no_autostart,
+        }) => cmd_install(!no_start, !no_autostart),
+        Some(Commands::Autostart { action }) => cmd_autostart(action),
         Some(Commands::Uninstall) => cmd_uninstall(),
         Some(Commands::Status) => cmd_status(),
         None => cmd_sync(
@@ -233,18 +253,46 @@ fn main() {
     }
 }
 
-fn cmd_install(start_now: bool) -> Result<(), String> {
-    let dir = autostart::install_and_register(start_now)?;
+fn cmd_install(start_now: bool, enable_autostart: bool) -> Result<(), String> {
+    let dir = autostart::install_and_register(start_now, enable_autostart)?;
     println!("Installiert nach: {}", dir.display());
-    println!(
-        "Autostart registriert: HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\{}",
-        autostart::AUTOSTART_VALUE_NAME
-    );
+    if enable_autostart {
+        println!(
+            "Autostart registriert: HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\{}",
+            autostart::AUTOSTART_VALUE_NAME
+        );
+    } else {
+        println!("Autostart deaktiviert (--no-autostart).");
+    }
     if start_now {
         println!(
             "Hintergrund-Tray-Connector ({}) gestartet.",
             autostart::TRAY_EXE_NAME
         );
+    }
+    Ok(())
+}
+
+fn cmd_autostart(action: AutostartAction) -> Result<(), String> {
+    match action {
+        AutostartAction::On => {
+            autostart::set_autostart_enabled(true)?;
+            println!(
+                "Autostart aktiviert: {}",
+                autostart::query_hkcu_autostart()?.unwrap_or_default()
+            );
+        }
+        AutostartAction::Off => {
+            autostart::set_autostart_enabled(false)?;
+            println!("Autostart deaktiviert.");
+        }
+        AutostartAction::Status => {
+            if let Some(cmd) = autostart::query_hkcu_autostart()? {
+                println!("Autostart: aktiv ({cmd})");
+            } else {
+                println!("Autostart: deaktiviert");
+            }
+        }
     }
     Ok(())
 }

@@ -1,11 +1,11 @@
 # iCue Sync Connector
 
-**iCue Sync Connector** synchronisiert RGB-Beleuchtung live von **Corsair iCUE 5** (über das offizielle iCUE SDK v4 — inkl. Murals, Lighting Link und Profil-Effekten) auf:
+**iCue Sync Connector** (v1.1.0) synchronisiert RGB-Beleuchtung live von **Corsair iCUE 5** (über das offizielle iCUE SDK v4 — inkl. Murals, Lighting Link und Profil-Effekten) auf:
 
 - **G.SKILL Trident Z5 DDR5 RAM** (und kompatible ENE DRAM RGB-Module über `ENE_DRAM_RGB_AIO` / `AacHal_x64.dll` COM HAL)
 - **MSI GeForce RTX 40/50 GPUs** (über `nvapi64.dll` I2C direkt mit dem Onboard-ITE `IT8232`-Controller an Adresse `0x68` — **komplett ohne MSI Center / Mystic Light**)
 
-Ohne Umgehung von iCUE-Signaturprüfungen, ohne Konsolenfenster im Hintergrund und mit eigenständigem Windows-Installer.
+Ohne Umgehung von iCUE-Signaturprüfungen, ohne Konsolenfenster im Hintergrund, mit eigenem App-Icon und standalone Windows-Installer.
 
 ---
 
@@ -20,10 +20,15 @@ Ohne Umgehung von iCUE-Signaturprüfungen, ohne Konsolenfenster im Hintergrund u
   - Bei statischen Farben oder nicht-zyklischen Effekten schaltet der Connector automatisch auf **Live-Static-Sync** zurück (kein `MODE_IDLE`-Flackern, Rate-Limitierung per `gpu_fps`).
 - **LEDs aus bei deaktiviertem Sync (`off_when_disabled = true`)**:
   - Pausierter Sync, einzeln deaktivierte Ziele (RAM/GPU), getrennte iCUE-Verbindung oder Beenden der App schalten die betroffenen LEDs sauber aus.
-  - Einmalige Option im Tray: **`GPU-Standard (Flash): Aus speichern`** (schreibt `REG_SAVE = 0x3F` nur bei expliziter Nutzeraktion).
+  - Einmalige Option im GPU-Menü: **`Standard (Flash): Aus speichern`** (schreibt `REG_SAVE = 0x3F` nur bei expliziter Nutzeraktion).
 - **System-Tray & Autostart (`icue-sync-connector-tray.exe`)**:
-  - Leichtgewichtiger Hintergrundprozess (`BELOW_NORMAL_PRIORITY_CLASS`, Single-Instance-Guard, Standby/Wake-Refresh).
-  - Live-Menü für Quellgerät, Mapping-Modus (*Gradient*, *Durchschnitt*, *Mirror*), Helligkeit, GPU-Modus, GPU-Effekt-Tempo, GPU-Rate (Hz) und Ziel-Toggles.
+  - Eigenes Multi-Resolution-App-Icon in Tray, Explorer, Startmenü und Apps & Features.
+  - Strukturiertes, gruppiertes Kontextmenü:
+    - **Sync pausieren / fortsetzen**
+    - **Quellgerät (iCUE)** & **Helligkeit**
+    - **RAM (Trident Z5)** *(Sync aktiv + Mapping-Modus Gradient / Durchschnitt / Mirror)*
+    - **GPU (MSI RTX)** *(Sync aktiv + Modus + Effekt-Tempo + Live-Rate (Hz) + Standard (Flash): Aus speichern)*
+    - **Einstellungen** *(Mit Windows starten (Autostart) + Bei deaktiviertem Sync: LEDs aus)*
 
 ---
 
@@ -31,12 +36,14 @@ Ohne Umgehung von iCUE-Signaturprüfungen, ohne Konsolenfenster im Hintergrund u
 
 ### Option 1: Standalone-Installer (empfohlen)
 1. Lade **`iCue-Sync-Connector-Setup.exe`** aus den [GitHub Releases](../../releases) herunter.
-2. Starte `iCue-Sync-Connector-Setup.exe` (oder unbeaufsichtigt via `iCue-Sync-Connector-Setup.exe --silent`).
-3. Der Installer richtet `%LOCALAPPDATA%\iCue Sync Connector\`, den Windows-Autostart, Startmenü-Verknüpfungen und einen regulären Eintrag unter **Apps & Features** (inkl. Uninstaller) ein.
+2. Starte `iCue-Sync-Connector-Setup.exe` (im Assistenten kannst du wählen, ob Autostart aktiviert werden soll; unbeaufsichtigt via `--silent` und optional `--no-autostart`).
+3. Der Installer richtet `%LOCALAPPDATA%\iCue Sync Connector\`, optional den Windows-Autostart, Startmenü-Verknüpfungen und einen regulären Eintrag unter **Apps & Features** (inkl. Uninstaller) ein.
 
-### Option 2: CLI-Installation aus dem Build-Ordner
+### Option 2: CLI-Installation & Autostart-Verwaltung
 ```powershell
 .\icue-sync-connector.exe install
+.\icue-sync-connector.exe install --no-autostart
+.\icue-sync-connector.exe autostart on     # oder: off | status
 .\icue-sync-connector.exe status
 .\icue-sync-connector.exe uninstall
 ```
@@ -73,7 +80,7 @@ Konfiguration & Logs liegen unter:
 Vorausgesetzt wird eine Windows-Rust-Toolchain (`x86_64-pc-windows-gnu`, `cargo`):
 
 ```powershell
-# Tests, Release-Binaries und iCue-Sync-Connector-Setup.exe bauen
+# Tests, Release-Binaries, Icon-Embedding und iCue-Sync-Connector-Setup.exe bauen
 .\scripts\build-installer.ps1
 ```
 

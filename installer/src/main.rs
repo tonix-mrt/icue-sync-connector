@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 const APP_NAME: &str = "iCue Sync Connector";
-const APP_VERSION: &str = "1.0.0";
+const APP_VERSION: &str = "1.1.0";
 const PUBLISHER: &str = "Antonio Martorana";
 
 const TRAY_EXE_NAME: &str = "icue-sync-connector-tray.exe";
@@ -268,7 +268,7 @@ fn register_uninstall_entry(dir: &Path, tray_exe: &Path, uninstall_exe: &Path) -
             reg_set_sz(key, "DisplayVersion", APP_VERSION)?;
             reg_set_sz(key, "Publisher", PUBLISHER)?;
             reg_set_sz(key, "InstallLocation", &dir.display().to_string())?;
-            reg_set_sz(key, "DisplayIcon", &tray_exe.display().to_string())?;
+            reg_set_sz(key, "DisplayIcon", &format!("{},0", tray_exe.display()))?;
             reg_set_sz(key, "UninstallString", &uninstall_cmd)?;
             reg_set_sz(key, "QuietUninstallString", &quiet_cmd)?;
             reg_set_dword(key, "NoModify", 1)?;
@@ -319,32 +319,37 @@ fn create_start_menu_shortcuts(dir: &Path, tray_exe: &Path, uninstall_exe: &Path
         tray_exe,
         "",
         dir,
-        tray_exe,
+        Path::new(&format!("{},0", tray_exe.display())),
     );
     create_shortcut(
         &sm_dir.join(format!("{APP_NAME} deinstallieren.lnk")),
         uninstall_exe,
         "--uninstall",
         dir,
-        uninstall_exe,
+        Path::new(&format!("{},0", uninstall_exe.display())),
     );
 }
 
-fn run_install(silent: bool, no_start: bool) -> Result<(), String> {
+fn run_install(silent: bool, no_start: bool, mut enable_autostart: bool) -> Result<(), String> {
     let dst_dir = install_dir();
     if !silent {
         let prompt = format!(
             "{APP_NAME} v{APP_VERSION} wird installiert nach:\n{}\n\n\
             Enthalten:\n\
             • System-Tray Hintergrund-Connector + CLI\n\
-            • Windows-Autostart & Startmenü-Verknüpfungen\n\
-            • Offizieller Eintrag in Windows Apps & Features\n\n\
+            • Optionale Windows-Autostart-Einrichtung\n\
+            • Startmenü-Verknüpfungen & Apps & Features Eintrag\n\n\
             Installation starten?",
             dst_dir.display()
         );
         if msg_box(&prompt, MB_OKCANCEL | MB_ICONINFORMATION) == IDCANCEL {
             return Ok(());
         }
+        let auto_q = format!(
+            "Soll {APP_NAME} automatisch mit Windows starten?\n\n\
+            (Kann jederzeit im System-Tray unter 'Einstellungen' geändert werden.)"
+        );
+        enable_autostart = msg_box(&auto_q, MB_YESNO | MB_ICONQUESTION) == IDYES;
     }
 
     kill_running_instances();
@@ -383,7 +388,11 @@ fn run_install(silent: bool, no_start: bool) -> Result<(), String> {
     }
 
     let _ = reg_delete_run_value(LEGACY_AUTOSTART_VALUE_NAME);
-    register_autostart(&tray_dst)?;
+    if enable_autostart {
+        register_autostart(&tray_dst)?;
+    } else {
+        let _ = reg_delete_run_value(AUTOSTART_VALUE_NAME);
+    }
     register_uninstall_entry(&dst_dir, &tray_dst, &uninstall_dst)?;
     create_start_menu_shortcuts(&dst_dir, &tray_dst, &uninstall_dst);
 
@@ -396,15 +405,20 @@ fn run_install(silent: bool, no_start: bool) -> Result<(), String> {
     }
 
     if !silent {
+        let auto_note = if enable_autostart {
+            "Autostart: aktiviert."
+        } else {
+            "Autostart: deaktiviert (im Tray unter 'Einstellungen' aktivierbar)."
+        };
         let done_msg = format!(
             "{APP_NAME} v{APP_VERSION} wurde erfolgreich installiert!\n\n\
-            Installationsordner:\n{}\n\n\
+            Installationsordner:\n{}\n{auto_note}\n\n\
             {}",
             dst_dir.display(),
             if no_start {
                 "Du kannst den Connector jetzt über das Startmenü starten."
             } else {
-                "Der Connector läuft jetzt im System-Tray (neben der Uhr) und startet automatisch mit Windows."
+                "Der Connector läuft jetzt im System-Tray (neben der Uhr)."
             }
         );
         msg_box(&done_msg, MB_OK | MB_ICONINFORMATION);
@@ -471,6 +485,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut silent = false;
     let mut no_start = false;
+    let mut no_autostart = false;
     let mut uninstall = false;
 
     for a in args.iter().skip(1) {
@@ -478,6 +493,7 @@ fn main() {
         match low.as_str() {
             "--silent" | "/s" | "-s" => silent = true,
             "--no-start" | "/nostart" => no_start = true,
+            "--no-autostart" | "/noautostart" => no_autostart = true,
             "--uninstall" | "/u" | "-u" => uninstall = true,
             _ => {}
         }
@@ -486,7 +502,7 @@ fn main() {
     let res = if uninstall {
         run_uninstall(silent)
     } else {
-        run_install(silent, no_start)
+        run_install(silent, no_start, !no_autostart)
     };
 
     if let Err(e) = res {
