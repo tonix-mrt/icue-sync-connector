@@ -75,12 +75,30 @@ pub fn should_use_ram_hw_rainbow(
     src_all_black: bool,
     all_dimms_support_hw_rainbow: bool,
     ram_sync_dimms: bool,
+    icue_is_rainbow: bool,
 ) -> bool {
     mode == MappingMode::RainbowBar
         && brightness > 0
         && !src_all_black
         && all_dimms_support_hw_rainbow
         && !ram_sync_dimms
+        && icue_is_rainbow
+}
+
+/// Returns true when synced RAM `RainbowBar` should run on the 50 FPS PC quartz-clock path
+/// (requires iCUE to actually be running a rainbow cycle).
+pub fn should_use_ram_sw_rainbow_bar(
+    mode: MappingMode,
+    brightness: u8,
+    src_all_black: bool,
+    ram_sync_dimms: bool,
+    icue_is_rainbow: bool,
+) -> bool {
+    mode == MappingMode::RainbowBar
+        && brightness > 0
+        && !src_all_black
+        && ram_sync_dimms
+        && icue_is_rainbow
 }
 
 /// Computes the quartz-clock phase angle (degrees `0..360`) for `RainbowBar`.
@@ -95,9 +113,15 @@ pub fn effective_loop_fps(
     mode: MappingMode,
     brightness: u8,
     ram_sync_dimms: bool,
+    icue_is_rainbow: bool,
 ) -> u32 {
     let clamped = base_fps.clamp(1, 60);
-    if ram_sync_active && mode == MappingMode::RainbowBar && brightness > 0 && ram_sync_dimms {
+    if ram_sync_active
+        && mode == MappingMode::RainbowBar
+        && brightness > 0
+        && ram_sync_dimms
+        && icue_is_rainbow
+    {
         RAM_RAINBOW_SW_FPS.max(clamped)
     } else {
         clamped
@@ -258,7 +282,7 @@ impl RainbowDetector {
         let (h, s, v) = rgb_to_hsv(rgb.0, rgb.1, rgb.2);
         self.samples.push_back((now, rgb, h, s, v));
         while let Some((ts, _, _, _, _)) = self.samples.front() {
-            if now.saturating_duration_since(*ts) > Duration::from_millis(2400) {
+            if now.saturating_duration_since(*ts) > Duration::from_millis(9000) {
                 self.samples.pop_front();
             } else {
                 break;
@@ -278,62 +302,15 @@ impl RainbowDetector {
             return RainbowState::Inactive;
         }
 
+        let n = self.samples.len();
+        let Some(newest) = self.samples.back() else {
+            return RainbowState::Inactive;
+        };
         let Some(oldest) = self.samples.front() else {
             return RainbowState::Inactive;
         };
-        let dt = now.saturating_duration_since(oldest.0).as_secs_f32();
+        let dt = newest.0.saturating_duration_since(oldest.0).as_secs_f32();
 
-        // Check static color over the last 0.9s
-        if dt >= 0.9 {
-            let mut recent_static_cnt = 0usize;
-            let mut max_diff = 0u8;
-            for (ts, c, _, _, _) in self.samples.iter() {
-                if now.saturating_duration_since(*ts) <= Duration::from_millis(900) {
-                    recent_static_cnt += 1;
-                    max_diff = max_diff
-                        .max(c.0.abs_diff(rgb.0))
-                        .max(c.1.abs_diff(rgb.1))
-                        .max(c.2.abs_diff(rgb.2));
-                }
-            }
-            if recent_static_cnt >= 2 && max_diff <= 4 {
-                self.active = false;
-                self.pending_speed = None;
-                return RainbowState::Inactive;
-            }
-        }
-
-        let mut signed_hue_sum = 0.0f32;
-        let mut abs_hue_sum = 0.0f32;
-        let mut chromatic_act = 0usize;
-        let mut recent_09_total = 0usize;
-        let mut recent_09_chromatic = 0usize;
-
-        let mut prev_h: Option<f32> = None;
-        let mut prev_ok = false;
-        for (ts, _, hue, sat, val) in self.samples.iter() {
-            let ok_act = *sat >= 0.40 && *val >= 0.15;
-            if ok_act {
-                chromatic_act += 1;
-            }
-            if now.saturating_duration_since(*ts) <= Duration::from_millis(900) {
-                recent_09_total += 1;
-                if *sat >= 0.35 && *val >= 0.12 {
-                    recent_09_chromatic += 1;
-                }
-            }
-            if let Some(ph) = prev_h {
-                if prev_ok && *sat >= 0.35 && *val >= 0.12 {
-                    let d = signed_hue_delta(ph, *hue);
-                    signed_hue_sum += d;
-                    abs_hue_sum += d.abs();
-                }
-            }
-            prev_h = Some(*hue);
-            prev_ok = *sat >= 0.35 && *val >= 0.12;
-        }
-
-        let monotonicity = signed_hue_sum.abs() / abs_hue_sum.max(1.0);
         let speed_from_deg_per_sec = |dps: f32| -> GpuEffectSpeed {
             if dps < 25.0 {
                 GpuEffectSpeed::Slow
@@ -345,16 +322,69 @@ impl RainbowDetector {
         };
 
         if !self.active {
-            if dt >= 0.9
-                && self.samples.len() >= 6
-                && chromatic_act * 4 >= self.samples.len() * 3
-                && signed_hue_sum.abs() >= 30.0
-                && monotonicity >= 0.80
+            // Require the latest sample to be strongly chromatic (`sat >= 0.50 && val >= 0.15`).
+            if newest.3 < 0.50 || newest.4 < 0.15 || n < 10 {
+                return RainbowState::Inactive;
+            }
+
+            // Walk backwards to find the longest unbroken smooth chromatic monotonic suffix.
+            let mut suffix_start = n - 1;
+            let mut signed_sum = 0.0f32;
+            let mut abs_sum = 0.0f32;
+            let init_sector = ((newest.2.rem_euclid(360.0) / 60.0) as u32) % 6;
+            let mut sector_mask: u8 = 1u8 << init_sector;
+
+            for idx in (0..(n - 1)).rev() {
+                let (_, _, o_h, o_s, o_v) = self.samples[idx];
+                if o_s < 0.50 || o_v < 0.15 {
+                    break;
+                }
+                let n_h = self.samples[idx + 1].2;
+                let d = signed_hue_delta(o_h, n_h);
+                if d.abs() > 45.0 {
+                    break;
+                }
+                let next_signed = signed_sum + d;
+                let next_abs = abs_sum + d.abs();
+                if next_abs >= 30.0 && (next_signed.abs() / next_abs) < 0.85 {
+                    break;
+                }
+                signed_sum = next_signed;
+                abs_sum = next_abs;
+                suffix_start = idx;
+                let sec = ((o_h.rem_euclid(360.0) / 60.0) as u32) % 6;
+                sector_mask |= 1u8 << sec;
+            }
+
+            let suffix_count = n - suffix_start;
+            let suffix_dt = newest
+                .0
+                .saturating_duration_since(self.samples[suffix_start].0)
+                .as_secs_f32();
+            let monotonicity = signed_sum.abs() / abs_sum.max(1.0);
+
+            let mut recent_10_signed = 0.0f32;
+            for idx in suffix_start..(n - 1) {
+                let (o_ts, _, o_h, _, _) = self.samples[idx];
+                let (n_ts, _, n_h, _, _) = self.samples[idx + 1];
+                if now.saturating_duration_since(n_ts) <= Duration::from_millis(1000)
+                    && now.saturating_duration_since(o_ts) <= Duration::from_millis(1200)
+                {
+                    recent_10_signed += signed_hue_delta(o_h, n_h);
+                }
+            }
+
+            if suffix_dt >= 1.2
+                && suffix_count >= 10
+                && signed_sum.abs() >= 210.0
+                && monotonicity >= 0.92
+                && sector_mask.count_ones() >= 4
+                && (recent_10_signed * signed_sum.signum()) >= 12.0
             {
-                let dps = signed_hue_sum.abs() / dt.max(0.1);
+                let dps = signed_sum.abs() / suffix_dt.max(0.1);
                 self.active = true;
                 self.last_speed = speed_from_deg_per_sec(dps);
-                self.last_reverse = signed_hue_sum < 0.0;
+                self.last_reverse = signed_sum < 0.0;
                 self.pending_speed = None;
                 return RainbowState::Active {
                     speed: self.last_speed,
@@ -364,34 +394,112 @@ impl RainbowDetector {
             return RainbowState::Inactive;
         }
 
-        // Currently active: check exit conditions
-        if recent_09_total >= 3 && (recent_09_chromatic * 10) < (recent_09_total * 3) {
+        // Currently active: fast exit checks on profile switches, jumps, reversals, static/white/black/breathing.
+        let expected_sign = if self.last_reverse { -1.0f32 } else { 1.0f32 };
+
+        // Immediate jump exit (e.g. abrupt profile switch to another chromatic color)
+        if n >= 2 {
+            let prev = self.samples[n - 2];
+            if prev.3 >= 0.35
+                && prev.4 >= 0.12
+                && newest.3 >= 0.35
+                && newest.4 >= 0.12
+                && signed_hue_delta(prev.2, newest.2).abs() > 55.0
+            {
+                self.active = false;
+                self.pending_speed = None;
+                return RainbowState::Inactive;
+            }
+        }
+
+        // Static color exit over the last 0.7s and non-chromatic check over 0.7s
+        let mut recent_07_total = 0usize;
+        let mut recent_07_chromatic = 0usize;
+        let mut max_diff_07 = 0u8;
+        for (ts, c, _, sat, val) in self.samples.iter() {
+            if now.saturating_duration_since(*ts) <= Duration::from_millis(700) {
+                recent_07_total += 1;
+                if *sat >= 0.35 && *val >= 0.12 {
+                    recent_07_chromatic += 1;
+                }
+                max_diff_07 = max_diff_07
+                    .max(c.0.abs_diff(rgb.0))
+                    .max(c.1.abs_diff(rgb.1))
+                    .max(c.2.abs_diff(rgb.2));
+            }
+        }
+        if dt >= 0.7 && recent_07_total >= 2 && max_diff_07 <= 4 {
             self.active = false;
             self.pending_speed = None;
             return RainbowState::Inactive;
         }
-        if abs_hue_sum >= 35.0 && monotonicity < 0.50 {
+        if recent_07_total >= 3 && (recent_07_chromatic * 10) < (recent_07_total * 3) {
             self.active = false;
             self.pending_speed = None;
             return RainbowState::Inactive;
         }
 
-        if dt >= 0.9 && signed_hue_sum.abs() >= 15.0 {
-            let cand_speed = speed_from_deg_per_sec(signed_hue_sum.abs() / dt.max(0.1));
-            if cand_speed != self.last_speed {
-                match self.pending_speed {
-                    Some((ps, since)) if ps == cand_speed => {
-                        if now.saturating_duration_since(since) >= Duration::from_millis(1800) {
-                            self.last_speed = cand_speed;
-                            self.pending_speed = None;
+        let mut r10_signed = 0.0f32;
+        let mut r10_abs = 0.0f32;
+        let mut r15_signed = 0.0f32;
+        let mut r24_signed = 0.0f32;
+        let mut r24_first_ts: Option<Instant> = None;
+
+        for idx in 0..(n - 1) {
+            let (o_ts, _, o_h, o_s, o_v) = self.samples[idx];
+            let (n_ts, _, n_h, n_s, n_v) = self.samples[idx + 1];
+            if o_s < 0.35 || o_v < 0.12 || n_s < 0.35 || n_v < 0.12 {
+                continue;
+            }
+            let d = signed_hue_delta(o_h, n_h);
+            let age = now.saturating_duration_since(n_ts);
+            if age <= Duration::from_millis(1000) {
+                r10_signed += d;
+                r10_abs += d.abs();
+            }
+            if age <= Duration::from_millis(1500) {
+                r15_signed += d;
+            }
+            if age <= Duration::from_millis(2400) {
+                r24_signed += d;
+                if r24_first_ts.is_none() {
+                    r24_first_ts = Some(o_ts);
+                }
+            }
+        }
+
+        if (r10_abs >= 25.0 && (r10_signed * expected_sign) < 0.0)
+            || (r10_abs >= 30.0 && (r10_signed.abs() / r10_abs) < 0.55)
+        {
+            self.active = false;
+            self.pending_speed = None;
+            return RainbowState::Inactive;
+        }
+        if dt >= 1.5 && (r15_signed * expected_sign) < 12.0 {
+            self.active = false;
+            self.pending_speed = None;
+            return RainbowState::Inactive;
+        }
+
+        if let Some(t_first) = r24_first_ts {
+            let r24_dt = newest.0.saturating_duration_since(t_first).as_secs_f32();
+            if r24_dt >= 0.9 && r24_signed.abs() >= 15.0 {
+                let cand_speed = speed_from_deg_per_sec(r24_signed.abs() / r24_dt.max(0.1));
+                if cand_speed != self.last_speed {
+                    match self.pending_speed {
+                        Some((ps, since)) if ps == cand_speed => {
+                            if now.saturating_duration_since(since) >= Duration::from_millis(1800) {
+                                self.last_speed = cand_speed;
+                                self.pending_speed = None;
+                            }
+                        }
+                        _ => {
+                            self.pending_speed = Some((cand_speed, now));
                         }
                     }
-                    _ => {
-                        self.pending_speed = Some((cand_speed, now));
-                    }
+                } else {
+                    self.pending_speed = None;
                 }
-            } else {
-                self.pending_speed = None;
             }
         }
 
@@ -915,6 +1023,8 @@ pub fn run_sync_worker(
         last_ram_frame = None;
         last_gpu_color = None;
         rainbow_detector.reset();
+        let mut last_rainbow_state = RainbowState::Inactive;
+        let mut consecutive_black_polls: u8 = 0;
         let mut ram_hw_rainbow_active = false;
         let mut ram_sw_rainbow_logged = false;
         let mut ram_sw_rainbow_epoch = Instant::now();
@@ -952,6 +1062,8 @@ pub fn run_sync_worker(
                 last_icue_poll = None;
                 gpu_is_off = false;
                 rainbow_detector.reset();
+                last_rainbow_state = RainbowState::Inactive;
+                consecutive_black_polls = 0;
                 active_hw_effect = None;
                 if let Some(writer) = &gpu_writer {
                     writer.request_reinit();
@@ -1008,10 +1120,12 @@ pub fn run_sync_worker(
                 gpu_is_off,
             );
 
+            let icue_is_rainbow = matches!(last_rainbow_state, RainbowState::Active { .. });
             let want_high_res = ram_action == TargetAction::Sync
                 && settings.mode == MappingMode::RainbowBar
                 && settings.brightness > 0
-                && settings.ram_sync_dimms;
+                && settings.ram_sync_dimms
+                && icue_is_rainbow;
             if want_high_res && high_res_timer.is_none() {
                 high_res_timer = Some(HighResTimerGuard::acquire());
             } else if !want_high_res && high_res_timer.is_some() {
@@ -1025,6 +1139,7 @@ pub fn run_sync_worker(
                 settings.mode,
                 settings.brightness,
                 settings.ram_sync_dimms,
+                icue_is_rainbow,
             );
             let frame_period = Duration::from_secs_f64(1.0 / loop_fps as f64);
 
@@ -1036,11 +1151,15 @@ pub fn run_sync_worker(
                 ram_sw_perf_frames = 0;
                 ram_sw_perf_write_us = 0;
                 ram_sw_perf_logged = false;
+                consecutive_black_polls = 0;
             }
             if gpu_action == TargetAction::TurnOff {
                 apply_gpu_off(gpu_writer.as_ref(), &mut last_gpu_color, &mut gpu_is_off, false);
                 active_hw_effect = None;
+            }
+            if ram_action != TargetAction::Sync && gpu_action != TargetAction::Sync {
                 rainbow_detector.reset();
+                last_rainbow_state = RainbowState::Inactive;
             }
 
             if ram_action == TargetAction::Sync || gpu_action == TargetAction::Sync {
@@ -1065,24 +1184,29 @@ pub fn run_sync_worker(
                 }
 
                 if !cached_src_colors.is_empty() {
-                    let rainbow_state = if icue_polled_now {
-                        cached_src_colors
+                    if icue_polled_now {
+                        if cached_src_colors.iter().all(|&c| c == (0, 0, 0)) {
+                            consecutive_black_polls = consecutive_black_polls.saturating_add(1);
+                        } else {
+                            consecutive_black_polls = 0;
+                        }
+                        last_rainbow_state = cached_src_colors
                             .first()
                             .map(|&raw| rainbow_detector.observe(tick_start, raw))
-                            .unwrap_or(RainbowState::Inactive)
-                    } else {
-                        RainbowState::Inactive
-                    };
+                            .unwrap_or(RainbowState::Inactive);
+                    }
+                    let icue_is_rainbow = matches!(last_rainbow_state, RainbowState::Active { .. });
 
                     if ram_action == TargetAction::Sync {
-                        let src_all_black = cached_src_colors.iter().all(|&c| c == (0, 0, 0));
+                        let src_black_debounced = consecutive_black_polls >= 2;
 
                         if should_use_ram_hw_rainbow(
                             settings.mode,
                             settings.brightness,
-                            src_all_black,
+                            src_black_debounced,
                             ram_supports_hw_rainbow,
                             settings.ram_sync_dimms,
+                            icue_is_rainbow,
                         ) {
                             ram_sw_rainbow_logged = false;
                             if !ram_hw_rainbow_active {
@@ -1118,61 +1242,80 @@ pub fn run_sync_worker(
                                 }
                             }
                         } else {
-                            if ram_hw_rainbow_active {
-                                ram_hw_rainbow_active = false;
-                                last_ram_frame = None;
-                                if settings.mode != MappingMode::RainbowBar {
-                                    logging::log_info(
-                                        "RAM wechselt zurück zu Live-Sync (Manual-Modus).",
-                                    );
-                                }
-                            }
+                            let use_sw_rainbow_bar = should_use_ram_sw_rainbow_bar(
+                                settings.mode,
+                                settings.brightness,
+                                src_black_debounced,
+                                settings.ram_sync_dimms,
+                                icue_is_rainbow,
+                            ) || (settings.mode == MappingMode::RainbowBar
+                                && settings.brightness > 0
+                                && !src_black_debounced
+                                && icue_is_rainbow);
 
-                            let mapped = if settings.mode == MappingMode::RainbowBar {
-                                if settings.brightness == 0 || src_all_black {
-                                    ram_sw_rainbow_logged = false;
-                                    vec![(0, 0, 0); total_ram_leds]
-                                } else {
-                                    if !ram_sw_rainbow_logged {
-                                        ram_sw_rainbow_epoch = tick_start;
-                                        ram_sw_perf_start = Some(tick_start);
-                                        ram_sw_perf_frames = 0;
-                                        ram_sw_perf_write_us = 0;
-                                        ram_sw_perf_logged = false;
-                                        logging::log_info(&format!(
-                                            "RAM Synchron-Regenbogen-Laufleiste aktiviert (Quarz-Takt, Ziel {} FPS, {} DIMM(s) exakt taktsynchron – kein Drift)",
-                                            loop_fps,
-                                            ram_devices.len()
-                                        ));
-                                        ram_sw_rainbow_logged = true;
-                                    }
-                                    let phase_deg = rainbow_bar_phase_deg(
-                                        ram_sw_rainbow_epoch.elapsed().as_secs_f32(),
-                                    );
-                                    if settings.ram_sync_dimms {
-                                        let mut frame = Vec::with_capacity(total_ram_leds);
-                                        for dev in &ram_devices {
-                                            frame.extend(render_rainbow_bar(
-                                                dev.led_count(),
-                                                phase_deg,
-                                                settings.brightness,
-                                            ));
-                                        }
-                                        frame
-                                    } else {
-                                        render_rainbow_bar(
-                                            total_ram_leds,
+                            let mapped = if use_sw_rainbow_bar {
+                                if ram_hw_rainbow_active {
+                                    ram_hw_rainbow_active = false;
+                                    last_ram_frame = None;
+                                }
+                                if !ram_sw_rainbow_logged {
+                                    ram_sw_rainbow_epoch = tick_start;
+                                    ram_sw_perf_start = Some(tick_start);
+                                    ram_sw_perf_frames = 0;
+                                    ram_sw_perf_write_us = 0;
+                                    ram_sw_perf_logged = false;
+                                    let target_fps = RAM_RAINBOW_SW_FPS.max(settings.fps.clamp(1, 60));
+                                    logging::log_info(&format!(
+                                        "RAM Synchron-Regenbogen-Laufleiste aktiviert (Quarz-Takt, Ziel {} FPS, {} DIMM(s) exakt taktsynchron – kein Drift)",
+                                        target_fps,
+                                        ram_devices.len()
+                                    ));
+                                    ram_sw_rainbow_logged = true;
+                                }
+                                let phase_deg = rainbow_bar_phase_deg(
+                                    ram_sw_rainbow_epoch.elapsed().as_secs_f32(),
+                                );
+                                if settings.ram_sync_dimms {
+                                    let mut frame = Vec::with_capacity(total_ram_leds);
+                                    for dev in &ram_devices {
+                                        frame.extend(render_rainbow_bar(
+                                            dev.led_count(),
                                             phase_deg,
                                             settings.brightness,
-                                        )
+                                        ));
                                     }
+                                    frame
+                                } else {
+                                    render_rainbow_bar(
+                                        total_ram_leds,
+                                        phase_deg,
+                                        settings.brightness,
+                                    )
                                 }
                             } else {
-                                ram_sw_rainbow_logged = false;
+                                if ram_hw_rainbow_active || ram_sw_rainbow_logged {
+                                    ram_hw_rainbow_active = false;
+                                    ram_sw_rainbow_logged = false;
+                                    last_ram_frame = None;
+                                    if settings.mode == MappingMode::RainbowBar {
+                                        logging::log_info(
+                                            "RAM wechselt zurück zu Live-Sync (iCUE-Profil ohne Regenbogen-Effekt).",
+                                        );
+                                    } else {
+                                        logging::log_info(
+                                            "RAM wechselt zurück zu Live-Sync (Manual-Modus).",
+                                        );
+                                    }
+                                }
+                                let live_mode = if settings.mode == MappingMode::RainbowBar {
+                                    MappingMode::Gradient
+                                } else {
+                                    settings.mode
+                                };
                                 map_ram_frame(
                                     &cached_src_colors,
                                     &dimm_led_counts,
-                                    settings.mode,
+                                    live_mode,
                                     settings.brightness,
                                     settings.ram_sync_dimms,
                                 )
@@ -1226,7 +1369,7 @@ pub fn run_sync_worker(
 
                     if icue_polled_now && gpu_action == TargetAction::Sync {
                         if let Some(writer) = &gpu_writer {
-                            let (det_speed, det_rev) = match rainbow_state {
+                            let (det_speed, det_rev) = match last_rainbow_state {
                                 RainbowState::Active {
                                     speed,
                                     reverse_direction,
@@ -1254,7 +1397,7 @@ pub fn run_sync_worker(
                                         if let RainbowState::Active {
                                             speed,
                                             reverse_direction,
-                                        } = rainbow_state
+                                        } = last_rainbow_state
                                         {
                                             Some((
                                                 GpuHardwareEffect::Rainbow,
@@ -1468,10 +1611,10 @@ mod tests {
         let mut det = RainbowDetector::new();
         let t0 = Instant::now();
         let mut last_state = RainbowState::Inactive;
-        // 45 deg/sec sweep over 1.2s at 15 Hz -> Mid speed
-        for i in 0..18 {
+        // 60 deg/sec full multi-sector sweep over 4.0s at 15 Hz (240 deg total) -> Mid speed
+        for i in 0..61 {
             let t = t0 + Duration::from_millis(i * 67);
-            let hue = (i as f32 * 3.0).rem_euclid(360.0);
+            let hue = (i as f32 * 4.0).rem_euclid(360.0);
             last_state = det.observe(t, hsv_to_rgb_test(hue, 1.0, 1.0));
         }
         assert_eq!(
@@ -1482,19 +1625,19 @@ mod tests {
             }
         );
 
-        // Hold static color for >0.9s -> returns to Inactive
-        let t_hold = t0 + Duration::from_millis(18 * 67);
-        for i in 0..16 {
+        // Hold static color -> returns to Inactive
+        let t_hold = t0 + Duration::from_millis(61 * 67);
+        for i in 0..15 {
             let t = t_hold + Duration::from_millis(i * 67);
             last_state = det.observe(t, (0, 128, 255));
         }
         assert_eq!(last_state, RainbowState::Inactive);
 
-        // Fresh sweep, then black exit
+        // Fresh reverse sweep (-100 deg/sec over 2.5s = -250 deg) -> Fast speed, then black exit
         det.reset();
-        for i in 0..18 {
+        for i in 0..38 {
             let t = t0 + Duration::from_millis(i * 67);
-            let hue = (360.0 - i as f32 * 6.5).rem_euclid(360.0);
+            let hue = (360.0 - i as f32 * 6.7).rem_euclid(360.0);
             last_state = det.observe(t, hsv_to_rgb_test(hue, 1.0, 1.0));
         }
         assert_eq!(
@@ -1504,10 +1647,98 @@ mod tests {
                 reverse_direction: true,
             }
         );
-        let tb = t0 + Duration::from_millis(18 * 67);
+        let tb = t0 + Duration::from_millis(38 * 67);
         det.observe(tb, (0, 0, 0));
         last_state = det.observe(tb + Duration::from_millis(100), (0, 0, 0));
         assert_eq!(last_state, RainbowState::Inactive);
+    }
+
+    #[test]
+    fn rainbow_detector_exits_on_single_color_breathing() {
+        let mut det = RainbowDetector::new();
+        let t0 = Instant::now();
+        let mut last_state = RainbowState::Inactive;
+        for i in 0..61 {
+            let t = t0 + Duration::from_millis(i * 67);
+            let hue = (i as f32 * 4.0).rem_euclid(360.0);
+            last_state = det.observe(t, hsv_to_rgb_test(hue, 1.0, 1.0));
+        }
+        assert!(matches!(last_state, RainbowState::Active { .. }));
+
+        // Pulse pure blue across different brightness levels for >2s (hue unchanged) -> Inactive
+        let t_pulse = t0 + Duration::from_millis(61 * 67);
+        for i in 0..36 {
+            let t = t_pulse + Duration::from_millis(i * 67);
+            let val = 0.20 + 0.80 * ((i % 10) as f32 / 9.0);
+            last_state = det.observe(t, hsv_to_rgb_test(240.0, 1.0, val));
+        }
+        assert_eq!(last_state, RainbowState::Inactive);
+    }
+
+    #[test]
+    fn rainbow_detector_rejects_two_color_shifts_and_limited_gradients() {
+        let scenarios: [(&str, f32, f32, usize); 4] = [
+            // Ping-pong arcs across limited hue ranges (never spanning a full multi-sector cycle)
+            ("Desktop Green", 70.0, 165.0, 150),
+            ("Cobalt", 185.0, 245.0, 150),
+            ("SuperHot", 0.0, 45.0, 150),
+            ("Cyberpunk ping-pong", 305.0, 55.0 + 360.0, 150),
+        ];
+
+        for (label, h_min, h_max, ticks) in scenarios {
+            let mut det = RainbowDetector::new();
+            let t0 = Instant::now();
+            for i in 0..ticks {
+                // Oscillate back and forth over 30 ticks (~2s half-period)
+                let phase = (i % 60) as f32 / 30.0;
+                let frac = if phase <= 1.0 { phase } else { 2.0 - phase };
+                let hue = (h_min + (h_max - h_min) * frac).rem_euclid(360.0);
+                let state = det.observe(
+                    t0 + Duration::from_millis(i as u64 * 67),
+                    hsv_to_rgb_test(hue, 1.0, 1.0),
+                );
+                assert_eq!(
+                    state,
+                    RainbowState::Inactive,
+                    "scenario '{label}' falsely activated Rainbow at tick {i} (hue={hue:.1})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rainbow_detector_activates_after_static_to_rainbow_jump_and_exits_on_jump() {
+        let mut det = RainbowDetector::new();
+        let t0 = Instant::now();
+        // Start on static Blue (240 deg) for 1.5s
+        for i in 0..22 {
+            let state = det.observe(t0 + Duration::from_millis(i * 67), hsv_to_rgb_test(240.0, 1.0, 1.0));
+            assert_eq!(state, RainbowState::Inactive);
+        }
+
+        // Jump to Red (0 deg) and sweep at ~110 deg/sec -> activates within ~2.3s
+        let t_sw = t0 + Duration::from_millis(22 * 67);
+        let mut state = RainbowState::Inactive;
+        for i in 0..36 {
+            let hue = (i as f32 * 7.3).rem_euclid(360.0);
+            state = det.observe(
+                t_sw + Duration::from_millis(i * 67),
+                hsv_to_rgb_test(hue, 1.0, 1.0),
+            );
+        }
+        assert!(matches!(
+            state,
+            RainbowState::Active {
+                speed: GpuEffectSpeed::Fast,
+                reverse_direction: false
+            }
+        ));
+
+        // Sudden profile jump (>55 deg jump) to static Green (120 deg) -> immediate 1-poll exit!
+        let next_hue = 120.0f32;
+        let t_jump = t_sw + Duration::from_millis(36 * 67);
+        let exited = det.observe(t_jump, hsv_to_rgb_test(next_hue, 1.0, 1.0));
+        assert_eq!(exited, RainbowState::Inactive);
     }
 
     #[test]
@@ -1517,6 +1748,7 @@ mod tests {
             100,
             false,
             true,
+            true,
             true
         ));
         assert!(should_use_ram_hw_rainbow(
@@ -1524,6 +1756,15 @@ mod tests {
             100,
             false,
             true,
+            false,
+            true
+        ));
+        assert!(!should_use_ram_hw_rainbow(
+            MappingMode::RainbowBar,
+            100,
+            false,
+            true,
+            false,
             false
         ));
         assert!(!should_use_ram_hw_rainbow(
@@ -1531,43 +1772,65 @@ mod tests {
             0,
             false,
             true,
-            false
+            false,
+            true
         ));
         assert!(!should_use_ram_hw_rainbow(
             MappingMode::RainbowBar,
             100,
             true,
             true,
-            false
+            false,
+            true
         ));
         assert!(!should_use_ram_hw_rainbow(
             MappingMode::RainbowBar,
             100,
             false,
             false,
-            false
+            false,
+            true
         ));
         assert!(!should_use_ram_hw_rainbow(
             MappingMode::Gradient,
             100,
             false,
             true,
-            false
+            false,
+            true
         ));
     }
 
     #[test]
     fn quartz_rainbow_bar_uses_high_fps_and_wraps_phase() {
+        assert!(should_use_ram_sw_rainbow_bar(
+            MappingMode::RainbowBar,
+            100,
+            false,
+            true,
+            true
+        ));
+        assert!(!should_use_ram_sw_rainbow_bar(
+            MappingMode::RainbowBar,
+            100,
+            false,
+            true,
+            false
+        ));
         assert_eq!(
-            effective_loop_fps(15, true, MappingMode::RainbowBar, 100, true),
+            effective_loop_fps(15, true, MappingMode::RainbowBar, 100, true, true),
             50
         );
         assert_eq!(
-            effective_loop_fps(15, true, MappingMode::RainbowBar, 100, false),
+            effective_loop_fps(15, true, MappingMode::RainbowBar, 100, true, false),
             15
         );
         assert_eq!(
-            effective_loop_fps(15, true, MappingMode::Gradient, 100, true),
+            effective_loop_fps(15, true, MappingMode::RainbowBar, 100, false, true),
+            15
+        );
+        assert_eq!(
+            effective_loop_fps(15, true, MappingMode::Gradient, 100, true, true),
             15
         );
         assert!((rainbow_bar_phase_deg(0.0) - 0.0).abs() < 1e-3);

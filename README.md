@@ -1,6 +1,6 @@
 # iCue Sync Connector
 
-**iCue Sync Connector** (v1.2.6) synchronisiert RGB-Beleuchtung live von **Corsair iCUE 5** (über das offizielle iCUE SDK v4 — inkl. Murals, Lighting Link und Profil-Effekten) auf:
+**iCue Sync Connector** (v1.2.7) synchronisiert RGB-Beleuchtung live von **Corsair iCUE 5** (über das offizielle iCUE SDK v4 — inkl. Murals, Lighting Link und Profil-Effekten) auf:
 
 - **G.SKILL Trident Z5 DDR5 RAM** (und kompatible ENE DRAM RGB-Module über `ENE_DRAM_RGB_AIO` / `AacHal_x64.dll` COM HAL)
 - **MSI GeForce RTX 40/50 GPUs** (über `nvapi64.dll` I2C direkt mit dem Onboard-ITE `IT8232`-Controller an Adresse `0x68` — **komplett ohne MSI Center / Mystic Light**)
@@ -13,7 +13,7 @@ Ohne Umgehung von iCUE-Signaturprüfungen, ohne Konsolenfenster im Hintergrund, 
 
 - **Offizielle iCUE-SDK-v4-Anbindung (`iCUESDK.x64_2019.dll`)**: Liest berechnete Farben direkt per `CorsairGetLedColors`, ohne iCUE die Steuerung über Lüfter, Kühler oder Hubs zu entziehen.
 - **Standalone für RAM & GPU**:
-  - **RAM**: Steuert `ENE_RGB_AURA` direkt über die registrierte ENE-HAL-COM-Schnittstelle an — inklusive **Regenbogen-Laufleiste (`rainbow-bar`)**: Bei aktiviertem `DIMMs synchron (gleiches Muster)` steuert ein gemeinsamer 50-FPS-Quarz-Takt beide Trident-Z5-Module absolut taktsynchron und ohne Drift; bei deaktiviertem DIMM-Sync läuft der native ENE-Hardware-Rainbow (`Effect 0x05`).
+  - **RAM**: Steuert `ENE_RGB_AURA` direkt über die registrierte ENE-HAL-COM-Schnittstelle an — inklusive **Regenbogen-Laufleiste (`rainbow-bar`)**: Läuft automatisch per 50-FPS-Quarz-Takt (`DIMMs synchron`) bzw. ENE-Hardware-Rainbow, sobald die Multi-Sektor-Rainbow-Erkennung ein iCUE-Regenbogen-Profil erkennt, und wechselt bei anderen iCUE-Profilen selbstständig auf Live-Sync zurück.
   - **MSI GPU**: Spricht direkt über NVIDIA NVAPI I2C mit dem `IT8232`-Chip (keine `MSI_Center`- oder `LEDKeeper2.exe`-Dienste nötig).
 - **Flüssiger Auto-Hardware-Rainbow auf MSI GPUs**:
   - Erkennt automatisch laufende iCUE-Regenbogen-Zyklen (`gpu_mode = "auto"`) und schaltet die GPU einmalig in ihren nativen Hardware-Effekt (`MODE_RAINBOW = 0x08`) um — absolut ruckelfrei ohne I2C-Bus-Drosselung.
