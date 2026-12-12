@@ -228,6 +228,8 @@ fn main() {
             } else {
                 cfg.ram_sync_dimms
             },
+            cfg.ram_hw_resync_secs,
+            cfg.game_mode_hw_rainbow,
             if no_gpu { false } else { cfg.sync_gpu },
             if keep_on_when_disabled {
                 false
@@ -257,6 +259,8 @@ fn main() {
             cfg.sdk_dll,
             cfg.sync_ram,
             cfg.ram_sync_dimms,
+            cfg.ram_hw_resync_secs,
+            cfg.game_mode_hw_rainbow,
             cfg.sync_gpu,
             cfg.off_when_disabled,
             true,
@@ -600,6 +604,8 @@ fn cmd_sync(
     sdk_dll: Option<PathBuf>,
     sync_ram: bool,
     ram_sync_dimms: bool,
+    ram_hw_resync_secs: u32,
+    game_mode_hw_rainbow: bool,
     sync_gpu: bool,
     off_when_disabled: bool,
     use_tray: bool,
@@ -625,6 +631,8 @@ fn cmd_sync(
         gpu_speed,
         sync_ram,
         ram_sync_dimms,
+        ram_hw_resync_secs,
+        game_mode_hw_rainbow,
         sync_gpu,
         off_when_disabled,
         config_path,

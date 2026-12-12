@@ -50,6 +50,8 @@ fn main() {
         cfg.gpu_speed,
         cfg.sync_ram,
         cfg.ram_sync_dimms,
+        cfg.ram_hw_resync_secs,
+        cfg.game_mode_hw_rainbow,
         cfg.sync_gpu,
         cfg.off_when_disabled,
         cfg_path,

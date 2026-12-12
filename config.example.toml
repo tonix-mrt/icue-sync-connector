@@ -10,7 +10,7 @@ mode = "gradient"
 # Bildrate für RAM in Hz (1..=60; 15-20 Hz ist optimal für SMBus)
 fps = 15
 
-# Ziel-Bildrate für die synchrone RAM-Regenbogen-Laufleiste (32 = effizient, 40 = ausgewogen, 50 = maximal)
+# Ziel-Bildrate für die synchrone RAM-Regenbogen-Laufleiste (20, 24, 32 = effizient, 40 = ausgewogen, 50 = maximal)
 ram_rainbow_fps = 32
 
 # Ziel-Bildrate für MSI GPU Live-Sync in Hz (1..=30; Standard: 7)
@@ -31,6 +31,12 @@ sync_gpu = true
 
 # Linken und rechten RAM-LED-Streifen synchron halten (gleiches Muster & Hardware-Phase)
 ram_sync_dimms = true
+
+# Periodischer Auto-Resync im ENE-Hardware-Rainbow-Modus in Sekunden (0 = aus, Standard: 15)
+ram_hw_resync_secs = 15
+
+# Game-Modus: Bei Vollbild-Spielen automatisch auf 0%-CPU Hardware-Rainbow umschalten
+game_mode_hw_rainbow = true
 
 # Bei deaktiviertem/pausiertem Sync LEDs automatisch ausschalten
 off_when_disabled = true

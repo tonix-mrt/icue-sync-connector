@@ -39,6 +39,8 @@ pub struct SyncRuntimeSettings {
     pub gpu_speed: GpuSpeedSetting,
     pub sync_ram: bool,
     pub ram_sync_dimms: bool,
+    pub ram_hw_resync_secs: u32,
+    pub game_mode_hw_rainbow: bool,
     pub sync_gpu: bool,
     pub off_when_disabled: bool,
 }
@@ -56,6 +58,8 @@ impl SharedSyncState {
         gpu_speed: GpuSpeedSetting,
         sync_ram: bool,
         ram_sync_dimms: bool,
+        ram_hw_resync_secs: u32,
+        game_mode_hw_rainbow: bool,
         sync_gpu: bool,
         off_when_disabled: bool,
         config_path: PathBuf,
@@ -81,6 +85,8 @@ impl SharedSyncState {
                 gpu_speed,
                 sync_ram,
                 ram_sync_dimms,
+                ram_hw_resync_secs,
+                game_mode_hw_rainbow,
                 sync_gpu,
                 off_when_disabled,
             }),
@@ -214,13 +220,21 @@ const CMD_TOGGLE_OFF_WHEN_DISABLED: usize = 1004;
 const CMD_TOGGLE_AUTOSTART: usize = 1005;
 const CMD_TOGGLE_RAM_SYNC_DIMMS: usize = 1006;
 const CMD_RAM_RESYNC_DIMMS: usize = 1007;
+const CMD_TOGGLE_GAME_MODE: usize = 1008;
 const CMD_MODE_GRADIENT: usize = 1010;
 const CMD_MODE_AVERAGE: usize = 1011;
 const CMD_MODE_MIRROR: usize = 1012;
 const CMD_MODE_RAINBOW_BAR: usize = 1013;
-const CMD_RAM_FPS_32: usize = 1014;
-const CMD_RAM_FPS_40: usize = 1015;
-const CMD_RAM_FPS_50: usize = 1016;
+const CMD_RAM_FPS_20: usize = 1014;
+const CMD_RAM_FPS_24: usize = 1015;
+const CMD_RAM_FPS_32: usize = 1016;
+const CMD_RAM_FPS_40: usize = 1017;
+const CMD_RAM_FPS_50: usize = 1018;
+const CMD_RAM_HW_RESYNC_OFF: usize = 1060;
+const CMD_RAM_HW_RESYNC_10: usize = 1061;
+const CMD_RAM_HW_RESYNC_15: usize = 1062;
+const CMD_RAM_HW_RESYNC_30: usize = 1063;
+const CMD_RAM_HW_RESYNC_60: usize = 1064;
 const CMD_BRIGHT_100: usize = 1020;
 const CMD_BRIGHT_75: usize = 1021;
 const CMD_BRIGHT_50: usize = 1022;
@@ -584,6 +598,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             )),
                         }
                     }
+                    CMD_TOGGLE_GAME_MODE => {
+                        if let Ok(mut s) = shared.settings.lock() {
+                            s.game_mode_hw_rainbow = !s.game_mode_hw_rainbow;
+                            logging::log_info(&format!(
+                                "Vollbild-/Game-Modus (Hardware-Rainbow) im Tray {}.",
+                                if s.game_mode_hw_rainbow {
+                                    "aktiviert"
+                                } else {
+                                    "deaktiviert"
+                                }
+                            ));
+                            shared.force_refresh.store(true, Ordering::Release);
+                            changed = true;
+                        }
+                    }
                     CMD_GPU_SAVE_OFF => {
                         shared.save_gpu_off_requested.store(true, Ordering::Release);
                     }
@@ -591,9 +620,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     CMD_MODE_AVERAGE => changed = set_mode(shared, MappingMode::Average),
                     CMD_MODE_MIRROR => changed = set_mode(shared, MappingMode::Mirror),
                     CMD_MODE_RAINBOW_BAR => changed = set_mode(shared, MappingMode::RainbowBar),
+                    CMD_RAM_FPS_20 => changed = set_ram_rainbow_fps(shared, 20),
+                    CMD_RAM_FPS_24 => changed = set_ram_rainbow_fps(shared, 24),
                     CMD_RAM_FPS_32 => changed = set_ram_rainbow_fps(shared, 32),
                     CMD_RAM_FPS_40 => changed = set_ram_rainbow_fps(shared, 40),
                     CMD_RAM_FPS_50 => changed = set_ram_rainbow_fps(shared, 50),
+                    CMD_RAM_HW_RESYNC_OFF => changed = set_ram_hw_resync_secs(shared, 0),
+                    CMD_RAM_HW_RESYNC_10 => changed = set_ram_hw_resync_secs(shared, 10),
+                    CMD_RAM_HW_RESYNC_15 => changed = set_ram_hw_resync_secs(shared, 15),
+                    CMD_RAM_HW_RESYNC_30 => changed = set_ram_hw_resync_secs(shared, 30),
+                    CMD_RAM_HW_RESYNC_60 => changed = set_ram_hw_resync_secs(shared, 60),
                     CMD_BRIGHT_100 => changed = set_brightness(shared, 100),
                     CMD_BRIGHT_75 => changed = set_brightness(shared, 75),
                     CMD_BRIGHT_50 => changed = set_brightness(shared, 50),
@@ -685,6 +721,23 @@ fn set_ram_rainbow_fps(shared: &SharedSyncState, fps: u32) -> bool {
     false
 }
 
+fn set_ram_hw_resync_secs(shared: &SharedSyncState, secs: u32) -> bool {
+    if let Ok(mut s) = shared.settings.lock() {
+        s.ram_hw_resync_secs = secs;
+        shared.force_refresh.store(true, Ordering::Release);
+        if secs == 0 {
+            logging::log_info("RAM Hardware Auto-Resync im Tray deaktiviert.");
+        } else {
+            logging::log_info(&format!(
+                "RAM Hardware Auto-Resync im Tray auf alle {} s gestellt.",
+                secs
+            ));
+        }
+        return true;
+    }
+    false
+}
+
 fn set_brightness(shared: &SharedSyncState, val: u8) -> bool {
     if let Ok(mut s) = shared.settings.lock() {
         s.brightness = val;
@@ -754,6 +807,8 @@ unsafe fn show_context_menu(hwnd: HWND) {
         gpu_speed,
         sync_ram,
         ram_sync_dimms,
+        ram_hw_resync_secs,
+        game_mode_hw_rainbow,
         sync_gpu,
         off_when_disabled,
     ) = shared
@@ -770,6 +825,8 @@ unsafe fn show_context_menu(hwnd: HWND) {
                 s.gpu_speed,
                 s.sync_ram,
                 s.ram_sync_dimms,
+                s.ram_hw_resync_secs,
+                s.game_mode_hw_rainbow,
                 s.sync_gpu,
                 s.off_when_disabled,
             )
@@ -783,6 +840,8 @@ unsafe fn show_context_menu(hwnd: HWND) {
             GpuSyncMode::Auto,
             GpuSpeedSetting::Auto,
             true,
+            true,
+            15,
             true,
             true,
             true,
@@ -905,7 +964,9 @@ unsafe fn show_context_menu(hwnd: HWND) {
         let ram_fps_submenu = CreatePopupMenu();
         if !ram_fps_submenu.is_null() {
             for (cmd, fps_val, text) in [
-                (CMD_RAM_FPS_32, 32u32, "32 FPS (Effizient – empfohlen)"),
+                (CMD_RAM_FPS_20, 20u32, "20 FPS (Ultra-Effizient)"),
+                (CMD_RAM_FPS_24, 24, "24 FPS (Sehr effizient)"),
+                (CMD_RAM_FPS_32, 32, "32 FPS (Effizient – Standard)"),
                 (CMD_RAM_FPS_40, 40, "40 FPS (Ausgewogen)"),
                 (CMD_RAM_FPS_50, 50, "50 FPS (Maximal)"),
             ] {
@@ -919,6 +980,28 @@ unsafe fn show_context_menu(hwnd: HWND) {
                 MF_POPUP,
                 ram_fps_submenu as usize,
                 ram_fps_lbl.as_ptr(),
+            );
+        }
+
+        let hw_resync_submenu = CreatePopupMenu();
+        if !hw_resync_submenu.is_null() {
+            for (cmd, secs_val, text) in [
+                (CMD_RAM_HW_RESYNC_OFF, 0u32, "Aus"),
+                (CMD_RAM_HW_RESYNC_10, 10, "Alle 10 s"),
+                (CMD_RAM_HW_RESYNC_15, 15, "Alle 15 s (Standard)"),
+                (CMD_RAM_HW_RESYNC_30, 30, "Alle 30 s"),
+                (CMD_RAM_HW_RESYNC_60, 60, "Alle 60 s"),
+            ] {
+                let flag = MF_STRING | if ram_hw_resync_secs == secs_val { MF_CHECKED } else { 0 };
+                let lbl = to_wide(text);
+                AppendMenuW(hw_resync_submenu, flag, cmd, lbl.as_ptr());
+            }
+            let hw_resync_lbl = to_wide("Hardware Auto-Resync");
+            AppendMenuW(
+                ram_submenu,
+                MF_POPUP,
+                hw_resync_submenu as usize,
+                hw_resync_lbl.as_ptr(),
             );
         }
 
@@ -1043,6 +1126,10 @@ unsafe fn show_context_menu(hwnd: HWND) {
         let off_flag = MF_STRING | if off_when_disabled { MF_CHECKED } else { 0 };
         let off_lbl = to_wide("Bei deaktiviertem Sync: LEDs aus");
         AppendMenuW(settings_submenu, off_flag, CMD_TOGGLE_OFF_WHEN_DISABLED, off_lbl.as_ptr());
+
+        let game_flag = MF_STRING | if game_mode_hw_rainbow { MF_CHECKED } else { 0 };
+        let game_lbl = to_wide("Game-Modus: Hardware-Rainbow im Vollbild");
+        AppendMenuW(settings_submenu, game_flag, CMD_TOGGLE_GAME_MODE, game_lbl.as_ptr());
 
         let settings_menu_lbl = to_wide("Einstellungen");
         AppendMenuW(menu, MF_POPUP, settings_submenu as usize, settings_menu_lbl.as_ptr());

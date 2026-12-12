@@ -1,6 +1,6 @@
 # iCue Sync Connector
 
-**iCue Sync Connector** (v1.2.8) synchronisiert RGB-Beleuchtung live von **Corsair iCUE 5** (über das offizielle iCUE SDK v4 — inkl. Murals, Lighting Link und Profil-Effekten) auf:
+**iCue Sync Connector** (v1.2.9) synchronisiert RGB-Beleuchtung live von **Corsair iCUE 5** (über das offizielle iCUE SDK v4 — inkl. Murals, Lighting Link und Profil-Effekten) auf:
 
 - **G.SKILL Trident Z5 DDR5 RAM** (und kompatible ENE DRAM RGB-Module über `ENE_DRAM_RGB_AIO` / `AacHal_x64.dll` COM HAL)
 - **MSI GeForce RTX 40/50 GPUs** (über `nvapi64.dll` I2C direkt mit dem Onboard-ITE `IT8232`-Controller an Adresse `0x68` — **komplett ohne MSI Center / Mystic Light**)
@@ -13,7 +13,7 @@ Ohne Umgehung von iCUE-Signaturprüfungen, ohne Konsolenfenster im Hintergrund, 
 
 - **Offizielle iCUE-SDK-v4-Anbindung (`iCUESDK.x64_2019.dll`)**: Liest berechnete Farben direkt per `CorsairGetLedColors`, ohne iCUE die Steuerung über Lüfter, Kühler oder Hubs zu entziehen.
 - **Standalone für RAM & GPU**:
-  - **RAM**: Steuert `ENE_RGB_AURA` direkt über die registrierte ENE-HAL-COM-Schnittstelle an — inklusive **Regenbogen-Laufleiste (`rainbow-bar`)**: Läuft automatisch per 32-FPS-Quarz-Takt (`32 / 40 / 50 FPS` wählbar, `DIMMs synchron`) bzw. ENE-Hardware-Rainbow, sobald die Multi-Sektor-Rainbow-Erkennung ein iCUE-Regenbogen-Profil erkennt, und wechselt bei anderen iCUE-Profilen selbstständig auf Live-Sync zurück. Zudem pausiert der Sync automatisch bei ausgeschaltetem Display oder Windows-Sperrbildschirm und läuft im Windows-Effizienzmodus (`EcoQoS`).
+  - **RAM**: Steuert `ENE_RGB_AURA` direkt über die registrierte ENE-HAL-COM-Schnittstelle an — inklusive **Regenbogen-Laufleiste (`rainbow-bar`)**: Läuft automatisch per Quarz-Takt (`20 / 24 / 32 / 40 / 50 FPS` wählbar, `DIMMs synchron`) bzw. ENE-Hardware-Rainbow (mit optionalem **Auto-Resync**), schaltet im **Vollbild-/Game-Modus** automatisch auf 0-%-CPU-Hardware-Rainbow um und wechselt bei anderen iCUE-Profilen selbstständig auf Live-Sync zurück. Zudem pausiert der Sync automatisch bei ausgeschaltetem Display oder Windows-Sperrbildschirm und läuft im Windows-Effizienzmodus (`EcoQoS`).
   - **MSI GPU**: Spricht direkt über NVIDIA NVAPI I2C mit dem `IT8232`-Chip (keine `MSI_Center`- oder `LEDKeeper2.exe`-Dienste nötig).
 - **Flüssiger Auto-Hardware-Rainbow auf MSI GPUs**:
   - Erkennt automatisch laufende iCUE-Regenbogen-Zyklen (`gpu_mode = "auto"`) und schaltet die GPU einmalig in ihren nativen Hardware-Effekt (`MODE_RAINBOW = 0x08`) um — absolut ruckelfrei ohne I2C-Bus-Drosselung.
@@ -26,9 +26,9 @@ Ohne Umgehung von iCUE-Signaturprüfungen, ohne Konsolenfenster im Hintergrund, 
   - Strukturiertes, gruppiertes Kontextmenü:
     - **Sync pausieren / fortsetzen**
     - **Quellgerät (iCUE)** & **Helligkeit**
-    - **RAM (Trident Z5)** *(Sync aktiv + DIMMs synchron (gleiches Muster) + DIMMs jetzt synchronisieren + Mapping-Modus Gradient / Durchschnitt / Mirror / Regenbogen-Laufleiste + Laufleisten-FPS 32 / 40 / 50)*
+    - **RAM (Trident Z5)** *(Sync aktiv + DIMMs synchron (gleiches Muster) + DIMMs jetzt synchronisieren + Mapping-Modus Gradient / Durchschnitt / Mirror / Regenbogen-Laufleiste + Laufleisten-FPS 20 / 24 / 32 / 40 / 50 + Hardware Auto-Resync)*
     - **GPU (MSI RTX)** *(Sync aktiv + Modus + Effekt-Tempo + Live-Rate (Hz) + Standard (Flash): Aus speichern)*
-    - **Einstellungen** *(Mit Windows starten (Autostart) + Bei deaktiviertem Sync: LEDs aus)*
+    - **Einstellungen** *(Mit Windows starten (Autostart) + Bei deaktiviertem Sync: LEDs aus + Game-Modus: Hardware-Rainbow im Vollbild)*
 
 ---
 

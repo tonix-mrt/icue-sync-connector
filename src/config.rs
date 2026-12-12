@@ -17,6 +17,10 @@ fn default_ram_rainbow_fps() -> u32 {
     32
 }
 
+fn default_ram_hw_resync_secs() -> u32 {
+    15
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum GpuSyncMode {
@@ -92,6 +96,12 @@ pub struct BridgeConfig {
     /// Keep left and right RAM DIMMs synchronized with the exact same pattern/phase.
     #[serde(default = "default_true")]
     pub ram_sync_dimms: bool,
+    /// Periodic ENE hardware-rainbow resync interval in seconds (0 = disabled, default 15).
+    #[serde(default = "default_ram_hw_resync_secs")]
+    pub ram_hw_resync_secs: u32,
+    /// Automatically switch RAM marquee to 0%-CPU hardware rainbow while a fullscreen app/game is active.
+    #[serde(default = "default_true")]
+    pub game_mode_hw_rainbow: bool,
     /// Enable syncing to MSI RTX GPU via NVAPI I2C.
     #[serde(default = "default_true")]
     pub sync_gpu: bool,
@@ -115,6 +125,8 @@ impl Default for BridgeConfig {
             sdk_dll: None,
             sync_ram: true,
             ram_sync_dimms: true,
+            ram_hw_resync_secs: default_ram_hw_resync_secs(),
+            game_mode_hw_rainbow: true,
             sync_gpu: true,
             off_when_disabled: true,
         }
@@ -184,6 +196,8 @@ mod tests {
             sdk_dll: None,
             sync_ram: true,
             ram_sync_dimms: false,
+            ram_hw_resync_secs: 30,
+            game_mode_hw_rainbow: false,
             sync_gpu: false,
             off_when_disabled: false,
         };
@@ -198,6 +212,8 @@ mod tests {
         let parsed: BridgeConfig = toml::from_str(legacy).unwrap();
         assert!(parsed.sync_ram);
         assert!(parsed.ram_sync_dimms);
+        assert_eq!(parsed.ram_hw_resync_secs, 15);
+        assert!(parsed.game_mode_hw_rainbow);
         assert!(parsed.sync_gpu);
         assert!(parsed.off_when_disabled);
         assert_eq!(parsed.gpu_fps, 7);

@@ -16,11 +16,26 @@ use std::time::{Duration, Instant};
 
 const GPU_DEADBAND_THRESHOLD: u8 = 1;
 const RAM_RAINBOW_DEG_PER_SEC: f32 = 120.0;
+const QUNS_BUSY: u32 = 2;
+const QUNS_RUNNING_D3D_FULL_SCREEN: u32 = 3;
 
 #[link(name = "winmm")]
 extern "system" {
     fn timeBeginPeriod(u_period: u32) -> u32;
     fn timeEndPeriod(u_period: u32) -> u32;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn SHQueryUserNotificationState(pquns: *mut u32) -> i32;
+}
+
+/// Returns true when Windows reports an active fullscreen app or Direct3D game
+/// (`QUNS_BUSY` or `QUNS_RUNNING_D3D_FULL_SCREEN`).
+pub fn is_fullscreen_app_active() -> bool {
+    let mut state: u32 = 0;
+    let hr = unsafe { SHQueryUserNotificationState(&mut state) };
+    hr == 0 && matches!(state, QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN)
 }
 
 struct HighResTimerGuard {
@@ -880,6 +895,8 @@ fn read_settings(shared: &SharedSyncState) -> SyncRuntimeSettings {
             gpu_speed: GpuSpeedSetting::Auto,
             sync_ram: true,
             ram_sync_dimms: true,
+            ram_hw_resync_secs: 15,
+            game_mode_hw_rainbow: true,
             sync_gpu: true,
             off_when_disabled: true,
         })
@@ -1051,6 +1068,8 @@ pub fn run_sync_worker(
         let mut last_rainbow_state = RainbowState::Inactive;
         let mut consecutive_black_polls: u8 = 0;
         let mut ram_hw_rainbow_active = false;
+        let mut ram_hw_sync_epoch = Instant::now();
+        let mut last_ram_hw_resync = Instant::now();
         let mut ram_sw_rainbow_logged = false;
         let mut ram_sw_rainbow_epoch = Instant::now();
         let mut ram_sw_perf_start: Option<Instant> = None;
@@ -1059,6 +1078,10 @@ pub fn run_sync_worker(
         let mut ram_sw_perf_logged = false;
         let mut high_res_timer: Option<HighResTimerGuard> = None;
         let mut last_icue_poll: Option<Instant> = None;
+        let mut last_fullscreen_check = Instant::now() - Duration::from_secs(2);
+        let mut fullscreen_active = false;
+        let mut last_game_mode_hw_forced = false;
+        let mut next_frame_deadline = Instant::now();
         let mut icue_raw_colors: Vec<CorsairLedColor> = led_ids
             .iter()
             .map(|&id| CorsairLedColor {
@@ -1089,6 +1112,7 @@ pub fn run_sync_worker(
                 last_gpu_color = None;
                 ram_is_off = false;
                 ram_hw_rainbow_active = false;
+                last_ram_hw_resync = Instant::now();
                 ram_sw_rainbow_logged = false;
                 ram_sw_perf_start = None;
                 ram_sw_perf_frames = 0;
@@ -1096,6 +1120,7 @@ pub fn run_sync_worker(
                 ram_sw_perf_logged = false;
                 ram_sw_rainbow_epoch = Instant::now();
                 last_icue_poll = None;
+                next_frame_deadline = Instant::now();
                 gpu_is_off = false;
                 rainbow_detector.reset();
                 last_rainbow_state = RainbowState::Inactive;
@@ -1149,6 +1174,33 @@ pub fn run_sync_worker(
             }
 
             let tick_start = Instant::now();
+            if settings.game_mode_hw_rainbow {
+                if last_fullscreen_check.elapsed() >= Duration::from_secs(1) {
+                    last_fullscreen_check = tick_start;
+                    fullscreen_active = is_fullscreen_app_active();
+                }
+            } else {
+                fullscreen_active = false;
+            }
+            let force_hw_rainbow_for_game = settings.game_mode_hw_rainbow
+                && fullscreen_active
+                && ram_supports_hw_rainbow;
+            if force_hw_rainbow_for_game != last_game_mode_hw_forced {
+                last_game_mode_hw_forced = force_hw_rainbow_for_game;
+                if settings.mode == MappingMode::RainbowBar && settings.ram_sync_dimms {
+                    if force_hw_rainbow_for_game {
+                        logging::log_info(
+                            "Vollbild-/Game-Modus erkannt – schalte RAM-Laufleiste auf Hardware-Rainbow (0 % CPU).",
+                        );
+                    } else {
+                        logging::log_info(
+                            "Vollbild-/Game-Modus beendet – schalte RAM-Laufleiste zurück auf Synchron-Modus.",
+                        );
+                    }
+                }
+            }
+            let effective_sw_dimm_sync = settings.ram_sync_dimms && !force_hw_rainbow_for_game;
+
             let paused = shared.is_effectively_paused();
             let ram_action = decide_target_action(
                 settings.sync_ram && !ram_devices.is_empty() && total_ram_leds > 0,
@@ -1170,14 +1222,14 @@ pub fn run_sync_worker(
                 ram_action == TargetAction::Sync,
                 settings.mode,
                 settings.brightness,
-                settings.ram_sync_dimms,
+                effective_sw_dimm_sync,
                 icue_is_rainbow,
                 settings.ram_rainbow_fps,
             );
             let want_high_res = ram_action == TargetAction::Sync
                 && settings.mode == MappingMode::RainbowBar
                 && settings.brightness > 0
-                && settings.ram_sync_dimms
+                && effective_sw_dimm_sync
                 && icue_is_rainbow;
             let target_timer_ms = desired_timer_period_ms(want_high_res, loop_fps);
             if high_res_timer.as_ref().map(|g| g.period_ms) != target_timer_ms {
@@ -1210,6 +1262,7 @@ pub fn run_sync_worker(
             if ram_action == TargetAction::Idle && gpu_action == TargetAction::Idle {
                 high_res_timer = None;
                 thread::sleep(Duration::from_millis(250));
+                next_frame_deadline = Instant::now();
                 continue;
             }
 
@@ -1259,7 +1312,7 @@ pub fn run_sync_worker(
                             settings.brightness,
                             src_black_debounced,
                             ram_supports_hw_rainbow,
-                            settings.ram_sync_dimms,
+                            effective_sw_dimm_sync,
                             icue_is_rainbow,
                         ) {
                             ram_sw_rainbow_logged = false;
@@ -1285,22 +1338,55 @@ pub fn run_sync_worker(
                                     }
                                 }
                                 if all_ok {
+                                    ram_hw_sync_epoch = Instant::now();
+                                    last_ram_hw_resync = ram_hw_sync_epoch;
                                     logging::log_info(&format!(
-                                        "RAM Hardware-Regenbogen-Laufleiste aktiviert (Effect 0x{:02X}, {} DIMM(s) – asynchroner MCU-Modus)",
+                                        "RAM Hardware-Regenbogen-Laufleiste aktiviert (Effect 0x{:02X}, {} DIMM(s){}, Auto-Resync: {})",
                                         first_eff_id,
-                                        ram_devices.len()
+                                        ram_devices.len(),
+                                        if force_hw_rainbow_for_game {
+                                            " – Game-Modus"
+                                        } else {
+                                            " – MCU-Modus"
+                                        },
+                                        if settings.ram_hw_resync_secs == 0 {
+                                            "aus".to_string()
+                                        } else {
+                                            format!("alle {} s", settings.ram_hw_resync_secs)
+                                        }
                                     ));
                                     ram_hw_rainbow_active = true;
                                     last_ram_frame = None;
                                     ram_is_off = false;
                                 }
+                            } else if ram_devices.len() > 1
+                                && settings.ram_hw_resync_secs > 0
+                                && last_ram_hw_resync.elapsed()
+                                    >= Duration::from_secs(settings.ram_hw_resync_secs as u64)
+                            {
+                                let tick = valid_ene_sync_tick(
+                                    ram_hw_sync_epoch.elapsed().as_millis() as u64,
+                                );
+                                for (dev, hw_opt) in
+                                    ram_devices.iter().zip(ram_rainbow_effects.iter())
+                                {
+                                    if let Some(hw_eff_id) = *hw_opt {
+                                        if let Err(e) = dev.synchronize(hw_eff_id, tick) {
+                                            logging::log_error(&format!(
+                                                "RAM Hardware Auto-Resync Fehler (DIMM {}): {e}",
+                                                dev.index
+                                            ));
+                                        }
+                                    }
+                                }
+                                last_ram_hw_resync = Instant::now();
                             }
                         } else {
                             let use_sw_rainbow_bar = should_use_ram_sw_rainbow_bar(
                                 settings.mode,
                                 settings.brightness,
                                 src_black_debounced,
-                                settings.ram_sync_dimms,
+                                effective_sw_dimm_sync,
                                 icue_is_rainbow,
                             ) || (settings.mode == MappingMode::RainbowBar
                                 && settings.brightness > 0
@@ -1522,12 +1608,14 @@ pub fn run_sync_worker(
                 }
             }
 
-            let elapsed = tick_start.elapsed();
-            if elapsed < frame_period {
-                let mut sleep_dur = frame_period - elapsed;
-                if high_res_timer.is_none() && loop_fps == 32 {
-                    sleep_dur = sleep_dur.saturating_sub(Duration::from_millis(4));
+            next_frame_deadline += frame_period;
+            let now = Instant::now();
+            if next_frame_deadline <= now {
+                if now.saturating_duration_since(next_frame_deadline) > frame_period {
+                    next_frame_deadline = now;
                 }
+            } else {
+                let sleep_dur = next_frame_deadline - now;
                 if !sleep_dur.is_zero() {
                     thread::sleep(sleep_dur);
                 }
@@ -1556,6 +1644,8 @@ pub fn persist_settings(config_path: &Path, settings: &SyncRuntimeSettings) {
     cfg.gpu_speed = settings.gpu_speed;
     cfg.sync_ram = settings.sync_ram;
     cfg.ram_sync_dimms = settings.ram_sync_dimms;
+    cfg.ram_hw_resync_secs = settings.ram_hw_resync_secs;
+    cfg.game_mode_hw_rainbow = settings.game_mode_hw_rainbow;
     cfg.sync_gpu = settings.sync_gpu;
     cfg.off_when_disabled = settings.off_when_disabled;
     if let Err(e) = cfg.save(config_path) {
@@ -1906,9 +1996,19 @@ mod tests {
             15
         );
         assert_eq!(desired_timer_period_ms(false, 50), None);
+        assert_eq!(desired_timer_period_ms(true, 20), None);
+        assert_eq!(desired_timer_period_ms(true, 24), None);
         assert_eq!(desired_timer_period_ms(true, 32), None);
         assert_eq!(desired_timer_period_ms(true, 40), Some(4));
         assert_eq!(desired_timer_period_ms(true, 50), Some(2));
+        assert_eq!(
+            effective_loop_fps(15, true, MappingMode::RainbowBar, 100, true, true, 20),
+            20
+        );
+        assert_eq!(
+            effective_loop_fps(15, true, MappingMode::RainbowBar, 100, true, true, 24),
+            24
+        );
         assert!((rainbow_bar_phase_deg(0.0) - 0.0).abs() < 1e-3);
         assert!((rainbow_bar_phase_deg(1.5) - 180.0).abs() < 1e-3);
         assert!((rainbow_bar_phase_deg(3.0) - 0.0).abs() < 1e-3);
