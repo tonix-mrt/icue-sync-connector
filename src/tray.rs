@@ -15,6 +15,7 @@ pub struct SharedSyncState {
     pub display_off: AtomicBool,
     pub session_locked: AtomicBool,
     pub force_refresh: AtomicBool,
+    pub ram_refresh_requested: AtomicBool,
     pub device_switch_requested: AtomicBool,
     pub device_list_refresh_requested: AtomicBool,
     pub save_gpu_off_requested: AtomicBool,
@@ -70,6 +71,7 @@ impl SharedSyncState {
             display_off: AtomicBool::new(false),
             session_locked: AtomicBool::new(false),
             force_refresh: AtomicBool::new(false),
+            ram_refresh_requested: AtomicBool::new(false),
             device_switch_requested: AtomicBool::new(false),
             device_list_refresh_requested: AtomicBool::new(false),
             save_gpu_off_requested: AtomicBool::new(false),
@@ -139,6 +141,10 @@ impl SharedSyncState {
 
     pub fn take_force_refresh(&self) -> bool {
         self.force_refresh.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn take_ram_refresh_requested(&self) -> bool {
+        self.ram_refresh_requested.swap(false, Ordering::AcqRel)
     }
 
     pub fn take_device_switch_requested(&self) -> bool {
@@ -536,7 +542,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         if let Ok(mut s) = shared.settings.lock() {
                             s.sync_ram = !s.sync_ram;
                             if s.sync_ram {
-                                shared.force_refresh.store(true, Ordering::Release);
+                                shared.ram_refresh_requested.store(true, Ordering::Release);
                             }
                             changed = true;
                         }
@@ -552,7 +558,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                                     "Durchgehend (kombiniert)"
                                 }
                             ));
-                            shared.force_refresh.store(true, Ordering::Release);
+                            shared.ram_refresh_requested.store(true, Ordering::Release);
                             changed = true;
                         }
                     }
@@ -560,7 +566,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         logging::log_info(
                             "Manuelle RAM-DIMM-Synchronisation im Tray ausgelöst.",
                         );
-                        shared.force_refresh.store(true, Ordering::Release);
+                        shared.ram_refresh_requested.store(true, Ordering::Release);
                     }
                     CMD_TOGGLE_GPU => {
                         if let Ok(mut s) = shared.settings.lock() {
@@ -609,7 +615,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                                     "deaktiviert"
                                 }
                             ));
-                            shared.force_refresh.store(true, Ordering::Release);
+                            shared.ram_refresh_requested.store(true, Ordering::Release);
                             changed = true;
                         }
                     }
@@ -700,7 +706,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 fn set_mode(shared: &SharedSyncState, mode: MappingMode) -> bool {
     if let Ok(mut s) = shared.settings.lock() {
         s.mode = mode;
-        shared.force_refresh.store(true, Ordering::Release);
+        shared.ram_refresh_requested.store(true, Ordering::Release);
         logging::log_info(&format!("RAM-Modus im Tray auf '{}' gestellt.", mode.label()));
         return true;
     }
@@ -711,7 +717,7 @@ fn set_ram_rainbow_fps(shared: &SharedSyncState, fps: u32) -> bool {
     if let Ok(mut s) = shared.settings.lock() {
         let clamped = fps.clamp(15, 60);
         s.ram_rainbow_fps = clamped;
-        shared.force_refresh.store(true, Ordering::Release);
+        shared.ram_refresh_requested.store(true, Ordering::Release);
         logging::log_info(&format!(
             "RAM-Laufleisten-FPS im Tray auf {} FPS gestellt.",
             clamped
@@ -724,7 +730,7 @@ fn set_ram_rainbow_fps(shared: &SharedSyncState, fps: u32) -> bool {
 fn set_ram_hw_resync_secs(shared: &SharedSyncState, secs: u32) -> bool {
     if let Ok(mut s) = shared.settings.lock() {
         s.ram_hw_resync_secs = secs;
-        shared.force_refresh.store(true, Ordering::Release);
+        shared.ram_refresh_requested.store(true, Ordering::Release);
         if secs == 0 {
             logging::log_info("RAM Hardware Auto-Resync im Tray deaktiviert.");
         } else {

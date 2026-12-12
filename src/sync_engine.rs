@@ -428,18 +428,25 @@ impl RainbowDetector {
         // Currently active: fast exit checks on profile switches, jumps, reversals, static/white/black/breathing.
         let expected_sign = if self.last_reverse { -1.0f32 } else { 1.0f32 };
 
-        // Immediate jump exit (e.g. abrupt profile switch to another chromatic color)
+        // Immediate jump exit (e.g. abrupt profile switch to another chromatic color).
+        // Scale the forward jump limit with `step_dt` so a brief scheduler/SMBus pause
+        // during a fast rainbow sweep does not trigger a false exit.
         if n >= 2 {
             let prev = self.samples[n - 2];
-            if prev.3 >= 0.35
-                && prev.4 >= 0.12
-                && newest.3 >= 0.35
-                && newest.4 >= 0.12
-                && signed_hue_delta(prev.2, newest.2).abs() > 55.0
-            {
-                self.active = false;
-                self.pending_speed = None;
-                return RainbowState::Inactive;
+            if prev.3 >= 0.35 && prev.4 >= 0.12 && newest.3 >= 0.35 && newest.4 >= 0.12 {
+                let d = signed_hue_delta(prev.2, newest.2);
+                let step_dt = newest.0.saturating_duration_since(prev.0).as_secs_f32();
+                let forward_limit = (55.0f32).max(step_dt * 260.0).min(150.0);
+                let is_jump = if d * expected_sign < 0.0 {
+                    d.abs() > 55.0
+                } else {
+                    d.abs() > forward_limit
+                };
+                if is_jump {
+                    self.active = false;
+                    self.pending_speed = None;
+                    return RainbowState::Inactive;
+                }
             }
         }
 
@@ -1130,6 +1137,19 @@ pub fn run_sync_worker(
                     writer.request_reinit();
                 }
             }
+            if shared.take_ram_refresh_requested() {
+                // RAM-only refresh/resync: never reset `rainbow_detector` or touch the GPU.
+                last_ram_frame = None;
+                ram_is_off = false;
+                ram_hw_rainbow_active = false;
+                last_ram_hw_resync = Instant::now();
+                ram_sw_rainbow_logged = false;
+                ram_sw_perf_start = None;
+                ram_sw_perf_frames = 0;
+                ram_sw_perf_write_us = 0;
+                ram_sw_perf_logged = false;
+                ram_sw_rainbow_epoch = Instant::now();
+            }
 
             let cur_ver = shared.settings_version.load(Ordering::Acquire);
             if cur_ver != cached_settings_ver {
@@ -1268,8 +1288,12 @@ pub fn run_sync_worker(
 
             if ram_action == TargetAction::Sync || gpu_action == TargetAction::Sync {
                 let mut icue_polled_now = false;
-                if last_icue_poll
-                    .map_or(true, |t| tick_start.saturating_duration_since(t) >= icue_period)
+                let poll_every_tick = loop_fps <= settings.fps.clamp(1, 60);
+                let poll_threshold = icue_period.saturating_sub(Duration::from_millis(5));
+                if poll_every_tick
+                    || last_icue_poll.map_or(true, |t| {
+                        tick_start.saturating_duration_since(t) >= poll_threshold
+                    })
                 {
                     match client.get_led_colors_into(
                         &src,
@@ -2038,5 +2062,31 @@ mod tests {
         let spanned = map_ram_frame(&src, &dimms, MappingMode::Gradient, 100, false);
         assert_eq!(spanned.len(), 16);
         assert_ne!(spanned[..8], spanned[8..16]);
+    }
+
+    #[test]
+    fn rainbow_detector_tolerates_brief_stall_in_forward_direction() {
+        let mut det = RainbowDetector::new();
+        let t0 = Instant::now();
+        let mut t_ms = 0u64;
+        let mut last = RainbowState::Inactive;
+        // Fast rainbow at 180 deg/sec, 15 FPS (~67 ms steps) for 2 seconds -> activates
+        for _ in 0..32 {
+            let hue = ((t_ms as f32 / 1000.0) * 180.0).rem_euclid(360.0);
+            let rgb = crate::mapper::hsv_to_rgb(hue, 1.0, 1.0);
+            last = det.observe(t0 + Duration::from_millis(t_ms), rgb);
+            t_ms += 67;
+        }
+        assert!(matches!(last, RainbowState::Active { .. }));
+
+        // Simulate a 350 ms scheduler/SMBus pause (+63 deg forward jump)
+        t_ms += 350;
+        let hue = ((t_ms as f32 / 1000.0) * 180.0).rem_euclid(360.0);
+        let rgb = crate::mapper::hsv_to_rgb(hue, 1.0, 1.0);
+        last = det.observe(t0 + Duration::from_millis(t_ms), rgb);
+        assert!(
+            matches!(last, RainbowState::Active { .. }),
+            "brief forward stall must not exit rainbow mode"
+        );
     }
 }
