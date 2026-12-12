@@ -3,18 +3,22 @@ use crate::config::{GpuSpeedSetting, GpuSyncMode};
 use crate::logging;
 use crate::mapper::MappingMode;
 use crate::sync_engine;
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub struct SharedSyncState {
     pub running: AtomicBool,
     pub paused: AtomicBool,
+    pub display_off: AtomicBool,
+    pub session_locked: AtomicBool,
     pub force_refresh: AtomicBool,
     pub device_switch_requested: AtomicBool,
+    pub device_list_refresh_requested: AtomicBool,
     pub save_gpu_off_requested: AtomicBool,
+    pub settings_version: AtomicU64,
     pub settings: Mutex<SyncRuntimeSettings>,
     pub status_text: Mutex<String>,
     pub active_device: Mutex<String>,
@@ -29,6 +33,7 @@ pub struct SyncRuntimeSettings {
     pub mode: MappingMode,
     pub brightness: u8,
     pub fps: u32,
+    pub ram_rainbow_fps: u32,
     pub gpu_fps: u32,
     pub gpu_mode: GpuSyncMode,
     pub gpu_speed: GpuSpeedSetting,
@@ -45,6 +50,7 @@ impl SharedSyncState {
         mode: MappingMode,
         brightness: u8,
         fps: u32,
+        ram_rainbow_fps: u32,
         gpu_fps: u32,
         gpu_mode: GpuSyncMode,
         gpu_speed: GpuSpeedSetting,
@@ -57,14 +63,19 @@ impl SharedSyncState {
         Arc::new(Self {
             running: AtomicBool::new(true),
             paused: AtomicBool::new(false),
+            display_off: AtomicBool::new(false),
+            session_locked: AtomicBool::new(false),
             force_refresh: AtomicBool::new(false),
             device_switch_requested: AtomicBool::new(false),
+            device_list_refresh_requested: AtomicBool::new(false),
             save_gpu_off_requested: AtomicBool::new(false),
+            settings_version: AtomicU64::new(1),
             settings: Mutex::new(SyncRuntimeSettings {
                 device_filter,
                 mode,
                 brightness,
                 fps,
+                ram_rainbow_fps: ram_rainbow_fps.clamp(15, 60),
                 gpu_fps: gpu_fps.clamp(1, 30),
                 gpu_mode,
                 gpu_speed,
@@ -79,6 +90,21 @@ impl SharedSyncState {
             gpu_name: Mutex::new(None),
             config_path,
         })
+    }
+
+    pub fn bump_settings_version(&self) {
+        self.settings_version.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn is_effectively_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+            || self.display_off.load(Ordering::Relaxed)
+            || self.session_locked.load(Ordering::Relaxed)
+    }
+
+    pub fn take_device_list_refresh_requested(&self) -> bool {
+        self.device_list_refresh_requested
+            .swap(false, Ordering::AcqRel)
     }
 
     pub fn set_gpu_name(&self, name: Option<String>) {
@@ -131,8 +157,27 @@ type LRESULT = isize;
 const WM_DESTROY: u32 = 0x0002;
 const WM_COMMAND: u32 = 0x0111;
 const WM_POWERBROADCAST: u32 = 0x0218;
+const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+const PBT_POWERSETTINGCHANGE: usize = 0x8013;
+const WTS_SESSION_LOCK: usize = 0x7;
+const WTS_SESSION_UNLOCK: usize = 0x8;
+const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0;
+const NOTIFY_FOR_THIS_SESSION: u32 = 0;
+
+/// `GUID_CONSOLE_DISPLAY_STATE` (`{6FE69556-704A-47A0-8F24-C28D936FDA47}`)
+const GUID_CONSOLE_DISPLAY_STATE: [u8; 16] = [
+    0x56, 0x95, 0xE6, 0x6F, 0x4A, 0x70, 0xA0, 0x47, 0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA,
+    0x47,
+];
+
+#[repr(C)]
+struct PowerBroadcastSetting {
+    power_setting: [u8; 16],
+    data_length: u32,
+    data: [u8; 1],
+}
 const WM_USER: u32 = 0x0400;
 const WM_TRAYICON: u32 = WM_USER + 1;
 const WM_RBUTTONUP: u32 = 0x0205;
@@ -173,6 +218,9 @@ const CMD_MODE_GRADIENT: usize = 1010;
 const CMD_MODE_AVERAGE: usize = 1011;
 const CMD_MODE_MIRROR: usize = 1012;
 const CMD_MODE_RAINBOW_BAR: usize = 1013;
+const CMD_RAM_FPS_32: usize = 1014;
+const CMD_RAM_FPS_40: usize = 1015;
+const CMD_RAM_FPS_50: usize = 1016;
 const CMD_BRIGHT_100: usize = 1020;
 const CMD_BRIGHT_75: usize = 1021;
 const CMD_BRIGHT_50: usize = 1022;
@@ -251,6 +299,10 @@ struct NotifyIconDataW {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> HINSTANCE;
+    fn GetModuleHandleA(lp_module_name: *const c_char) -> HINSTANCE;
+    fn LoadLibraryA(lp_lib_file_name: *const c_char) -> HINSTANCE;
+    fn FreeLibrary(h_lib_module: HINSTANCE) -> i32;
+    fn GetProcAddress(h_module: HINSTANCE, lp_proc_name: *const c_char) -> *const c_void;
 }
 
 #[link(name = "user32")]
@@ -394,6 +446,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_TRAYICON => {
             let event = (lparam & 0xFFFF) as u32;
             if event == WM_RBUTTONUP {
+                if let Some(shared) = get_shared(hwnd) {
+                    shared
+                        .device_list_refresh_requested
+                        .store(true, Ordering::Release);
+                }
                 show_context_menu(hwnd);
             } else if event == WM_LBUTTONDBLCLK {
                 if let Some(shared) = get_shared(hwnd) {
@@ -409,10 +466,45 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_POWERBROADCAST => {
             if matches!(wparam, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) {
                 if let Some(shared) = get_shared(hwnd) {
+                    shared.display_off.store(false, Ordering::Release);
                     shared.force_refresh.store(true, Ordering::Release);
+                }
+            } else if wparam == PBT_POWERSETTINGCHANGE && lparam != 0 {
+                let pbs = &*(lparam as *const PowerBroadcastSetting);
+                if pbs.power_setting == GUID_CONSOLE_DISPLAY_STATE && pbs.data_length >= 1 {
+                    if let Some(shared) = get_shared(hwnd) {
+                        let state = pbs.data[0];
+                        if state == 0 {
+                            if !shared.display_off.swap(true, Ordering::AcqRel) {
+                                logging::log_info(
+                                    "Display ausgeschaltet – pausiere Sync zum Stromsparen.",
+                                );
+                            }
+                        } else if shared.display_off.swap(false, Ordering::AcqRel) {
+                            shared.force_refresh.store(true, Ordering::Release);
+                            logging::log_info(
+                                "Display eingeschaltet – setze Sync fort.",
+                            );
+                        }
+                    }
                 }
             }
             1
+        }
+        WM_WTSSESSION_CHANGE => {
+            if let Some(shared) = get_shared(hwnd) {
+                if wparam == WTS_SESSION_LOCK {
+                    if !shared.session_locked.swap(true, Ordering::AcqRel) {
+                        logging::log_info("Windows gesperrt – pausiere Sync.");
+                    }
+                } else if wparam == WTS_SESSION_UNLOCK
+                    && shared.session_locked.swap(false, Ordering::AcqRel)
+                {
+                    shared.force_refresh.store(true, Ordering::Release);
+                    logging::log_info("Windows entsperrt – setze Sync fort.");
+                }
+            }
+            0
         }
         WM_COMMAND => {
             let cmd = wparam & 0xFFFF;
@@ -499,6 +591,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     CMD_MODE_AVERAGE => changed = set_mode(shared, MappingMode::Average),
                     CMD_MODE_MIRROR => changed = set_mode(shared, MappingMode::Mirror),
                     CMD_MODE_RAINBOW_BAR => changed = set_mode(shared, MappingMode::RainbowBar),
+                    CMD_RAM_FPS_32 => changed = set_ram_rainbow_fps(shared, 32),
+                    CMD_RAM_FPS_40 => changed = set_ram_rainbow_fps(shared, 40),
+                    CMD_RAM_FPS_50 => changed = set_ram_rainbow_fps(shared, 50),
                     CMD_BRIGHT_100 => changed = set_brightness(shared, 100),
                     CMD_BRIGHT_75 => changed = set_brightness(shared, 75),
                     CMD_BRIGHT_50 => changed = set_brightness(shared, 50),
@@ -550,6 +645,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     _ => {}
                 }
                 if changed {
+                    shared.bump_settings_version();
                     if let Ok(s) = shared.settings.lock() {
                         sync_engine::persist_settings(&shared.config_path, &s);
                     }
@@ -570,6 +666,20 @@ fn set_mode(shared: &SharedSyncState, mode: MappingMode) -> bool {
         s.mode = mode;
         shared.force_refresh.store(true, Ordering::Release);
         logging::log_info(&format!("RAM-Modus im Tray auf '{}' gestellt.", mode.label()));
+        return true;
+    }
+    false
+}
+
+fn set_ram_rainbow_fps(shared: &SharedSyncState, fps: u32) -> bool {
+    if let Ok(mut s) = shared.settings.lock() {
+        let clamped = fps.clamp(15, 60);
+        s.ram_rainbow_fps = clamped;
+        shared.force_refresh.store(true, Ordering::Release);
+        logging::log_info(&format!(
+            "RAM-Laufleisten-FPS im Tray auf {} FPS gestellt.",
+            clamped
+        ));
         return true;
     }
     false
@@ -638,6 +748,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
         device_filter,
         mode,
         brightness,
+        ram_rainbow_fps,
         gpu_fps,
         gpu_mode,
         gpu_speed,
@@ -653,6 +764,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
                 s.device_filter.clone(),
                 s.mode,
                 s.brightness,
+                s.ram_rainbow_fps,
                 s.gpu_fps,
                 s.gpu_mode,
                 s.gpu_speed,
@@ -666,6 +778,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
             None,
             MappingMode::Gradient,
             100,
+            32,
             7,
             GpuSyncMode::Auto,
             GpuSpeedSetting::Auto,
@@ -786,6 +899,27 @@ unsafe fn show_context_menu(hwnd: HWND) {
         ] {
             let lbl = to_wide(text);
             AppendMenuW(ram_submenu, mode_flag(m), cmd, lbl.as_ptr());
+        }
+
+        AppendMenuW(ram_submenu, MF_SEPARATOR, 0, ptr::null());
+        let ram_fps_submenu = CreatePopupMenu();
+        if !ram_fps_submenu.is_null() {
+            for (cmd, fps_val, text) in [
+                (CMD_RAM_FPS_32, 32u32, "32 FPS (Effizient – empfohlen)"),
+                (CMD_RAM_FPS_40, 40, "40 FPS (Ausgewogen)"),
+                (CMD_RAM_FPS_50, 50, "50 FPS (Maximal)"),
+            ] {
+                let flag = MF_STRING | if ram_rainbow_fps == fps_val { MF_CHECKED } else { 0 };
+                let lbl = to_wide(text);
+                AppendMenuW(ram_fps_submenu, flag, cmd, lbl.as_ptr());
+            }
+            let ram_fps_lbl = to_wide("Laufleisten-FPS");
+            AppendMenuW(
+                ram_submenu,
+                MF_POPUP,
+                ram_fps_submenu as usize,
+                ram_fps_lbl.as_ptr(),
+            );
         }
 
         let ram_menu_lbl = to_wide("RAM (Trident Z5)");
@@ -1009,6 +1143,48 @@ pub fn run_tray_loop(shared: Arc<SharedSyncState>) -> Result<(), String> {
         }
         Shell_NotifyIconW(NIM_ADD, &nid);
 
+        type RegPowerNotifFn =
+            unsafe extern "system" fn(HWND, *const [u8; 16], u32) -> *mut c_void;
+        type UnregPowerNotifFn = unsafe extern "system" fn(*mut c_void) -> i32;
+        type WtsRegSessionFn = unsafe extern "system" fn(HWND, u32) -> i32;
+        type WtsUnregSessionFn = unsafe extern "system" fn(HWND) -> i32;
+
+        let u32_mod = GetModuleHandleA(b"user32.dll\0".as_ptr() as *const c_char);
+        let power_notif_handle = if !u32_mod.is_null() {
+            let sym = GetProcAddress(
+                u32_mod,
+                b"RegisterPowerSettingNotification\0".as_ptr() as *const c_char,
+            );
+            if !sym.is_null() {
+                let reg_fn: RegPowerNotifFn = std::mem::transmute(sym);
+                reg_fn(
+                    hwnd,
+                    &GUID_CONSOLE_DISPLAY_STATE,
+                    DEVICE_NOTIFY_WINDOW_HANDLE,
+                )
+            } else {
+                ptr::null_mut()
+            }
+        } else {
+            ptr::null_mut()
+        };
+
+        let wts_mod = LoadLibraryA(b"wtsapi32.dll\0".as_ptr() as *const c_char);
+        let wts_registered = if !wts_mod.is_null() {
+            let sym = GetProcAddress(
+                wts_mod,
+                b"WTSRegisterSessionNotification\0".as_ptr() as *const c_char,
+            );
+            if !sym.is_null() {
+                let reg_fn: WtsRegSessionFn = std::mem::transmute(sym);
+                reg_fn(hwnd, NOTIFY_FOR_THIS_SESSION) != 0
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         let mut msg = Msg {
             hwnd: ptr::null_mut(),
             message: 0,
@@ -1022,6 +1198,30 @@ pub fn run_tray_loop(shared: Arc<SharedSyncState>) -> Result<(), String> {
             DispatchMessageW(&msg);
             if !shared.running.load(Ordering::Relaxed) {
                 break;
+            }
+        }
+
+        if wts_registered && !wts_mod.is_null() {
+            let sym = GetProcAddress(
+                wts_mod,
+                b"WTSUnRegisterSessionNotification\0".as_ptr() as *const c_char,
+            );
+            if !sym.is_null() {
+                let unreg_fn: WtsUnregSessionFn = std::mem::transmute(sym);
+                let _ = unreg_fn(hwnd);
+            }
+        }
+        if !wts_mod.is_null() {
+            FreeLibrary(wts_mod);
+        }
+        if !power_notif_handle.is_null() && !u32_mod.is_null() {
+            let sym = GetProcAddress(
+                u32_mod,
+                b"UnregisterPowerSettingNotification\0".as_ptr() as *const c_char,
+            );
+            if !sym.is_null() {
+                let unreg_fn: UnregPowerNotifFn = std::mem::transmute(sym);
+                let _ = unreg_fn(power_notif_handle);
             }
         }
 

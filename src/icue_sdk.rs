@@ -464,7 +464,7 @@ impl IcueClient {
         if led_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut colors: Vec<CorsairLedColor> = led_ids
+        let mut raw: Vec<CorsairLedColor> = led_ids
             .iter()
             .map(|&id| CorsairLedColor {
                 id,
@@ -474,18 +474,35 @@ impl IcueClient {
                 a: 255,
             })
             .collect();
+        let mut out = Vec::with_capacity(led_ids.len());
+        self.get_led_colors_into(device, &mut raw, &mut out)?;
+        Ok(out)
+    }
 
+    /// Reads current RGB LED colors into caller-owned reusable buffers (zero heap allocations).
+    pub fn get_led_colors_into(
+        &self,
+        device: &IcueDevice,
+        raw_buf: &mut [CorsairLedColor],
+        out: &mut Vec<(u8, u8, u8)>,
+    ) -> Result<(), CorsairError> {
+        if raw_buf.is_empty() {
+            out.clear();
+            return Ok(());
+        }
         let err = CorsairError::from_raw(unsafe {
             (self.fn_get_led_colors)(
                 device.id_raw.as_ptr(),
-                colors.len() as c_int,
-                colors.as_mut_ptr(),
+                raw_buf.len() as c_int,
+                raw_buf.as_mut_ptr(),
             )
         });
         if err != CorsairError::Success {
             return Err(err);
         }
-        Ok(colors.into_iter().map(|c| (c.r, c.g, c.b)).collect())
+        out.clear();
+        out.extend(raw_buf.iter().map(|c| (c.r, c.g, c.b)));
+        Ok(())
     }
 }
 

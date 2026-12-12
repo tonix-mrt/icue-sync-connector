@@ -1,5 +1,5 @@
 use crate::config::BridgeConfig;
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,10 @@ const ERROR_SUCCESS: i32 = 0;
 const ERROR_FILE_NOT_FOUND: i32 = 2;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+const PROCESS_POWER_THROTTLING: u32 = 4;
+const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
@@ -58,6 +62,13 @@ extern "system" {
     fn RegCloseKey(h_key: HKEY) -> i32;
 }
 
+#[repr(C)]
+struct ProcessPowerThrottlingState {
+    version: u32,
+    control_mask: u32,
+    state_mask: u32,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateMutexW(
@@ -69,6 +80,8 @@ extern "system" {
     fn GetLastError() -> u32;
     fn GetCurrentProcess() -> HANDLE;
     fn SetPriorityClass(h_process: HANDLE, dw_priority_class: u32) -> i32;
+    fn GetModuleHandleA(lp_module_name: *const c_char) -> *mut c_void;
+    fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *const c_void;
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -107,11 +120,34 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-/// Lowers process scheduling priority to `BELOW_NORMAL_PRIORITY_CLASS` so background sync never impacts foreground apps.
+/// Lowers process scheduling priority to `IDLE_PRIORITY_CLASS` and enables Windows 11 Efficiency
+/// Mode (`EcoQoS`) so background sync never steals boost clocks or game frametimes.
 pub fn set_below_normal_priority() {
+    type SetProcessInfoFn = unsafe extern "system" fn(HANDLE, u32, *const c_void, u32) -> i32;
+
     unsafe {
         let proc_h = GetCurrentProcess();
-        SetPriorityClass(proc_h, BELOW_NORMAL_PRIORITY_CLASS);
+        if SetPriorityClass(proc_h, IDLE_PRIORITY_CLASS) == 0 {
+            SetPriorityClass(proc_h, BELOW_NORMAL_PRIORITY_CLASS);
+        }
+        let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr() as *const c_char);
+        if !k32.is_null() {
+            let sym = GetProcAddress(k32, b"SetProcessInformation\0".as_ptr() as *const c_char);
+            if !sym.is_null() {
+                let set_proc_info: SetProcessInfoFn = std::mem::transmute(sym);
+                let state = ProcessPowerThrottlingState {
+                    version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                    control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                    state_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                };
+                let _ = set_proc_info(
+                    proc_h,
+                    PROCESS_POWER_THROTTLING,
+                    (&state as *const ProcessPowerThrottlingState) as *const c_void,
+                    std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+                );
+            }
+        }
     }
 }
 

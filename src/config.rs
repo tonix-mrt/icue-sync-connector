@@ -13,6 +13,10 @@ fn default_gpu_fps() -> u32 {
     7
 }
 
+fn default_ram_rainbow_fps() -> u32 {
+    32
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum GpuSyncMode {
@@ -64,6 +68,9 @@ pub struct BridgeConfig {
     pub mode: MappingMode,
     /// Target sync refresh rate in frames per second (1..=60).
     pub fps: u32,
+    /// Target refresh rate for synced RAM `RainbowBar` in frames per second (15..=60, default 32).
+    #[serde(default = "default_ram_rainbow_fps")]
+    pub ram_rainbow_fps: u32,
     /// Target refresh rate for MSI GPU NVAPI I2C commits in Hz (1..=30).
     #[serde(default = "default_gpu_fps")]
     pub gpu_fps: u32,
@@ -99,6 +106,7 @@ impl Default for BridgeConfig {
             device: None,
             mode: MappingMode::Gradient,
             fps: 15,
+            ram_rainbow_fps: default_ram_rainbow_fps(),
             gpu_fps: default_gpu_fps(),
             gpu_mode: GpuSyncMode::Auto,
             gpu_speed: GpuSpeedSetting::Auto,
@@ -167,6 +175,7 @@ mod tests {
             device: Some("Commander CORE XT".to_string()),
             mode: MappingMode::Mirror,
             fps: 20,
+            ram_rainbow_fps: 40,
             gpu_fps: 8,
             gpu_mode: GpuSyncMode::HardwareRainbow,
             gpu_speed: GpuSpeedSetting::Fast,
@@ -192,6 +201,7 @@ mod tests {
         assert!(parsed.sync_gpu);
         assert!(parsed.off_when_disabled);
         assert_eq!(parsed.gpu_fps, 7);
+        assert_eq!(parsed.ram_rainbow_fps, 32);
         assert_eq!(parsed.gpu_mode, GpuSyncMode::Auto);
         assert_eq!(parsed.gpu_speed, GpuSpeedSetting::Auto);
     }

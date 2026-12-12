@@ -44,6 +44,7 @@ fn main() {
         cfg.mode,
         cfg.brightness.min(100),
         cfg.fps.clamp(1, 60),
+        cfg.ram_rainbow_fps.clamp(15, 60),
         cfg.gpu_fps.clamp(1, 30),
         cfg.gpu_mode,
         cfg.gpu_speed,

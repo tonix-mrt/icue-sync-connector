@@ -118,6 +118,9 @@ enum Commands {
         /// Ziel-Bildrate in Hz (1..=60)
         #[arg(long)]
         fps: Option<u32>,
+        /// Ziel-Bildrate für synchrone RAM-Regenbogen-Laufleiste (15..=60, Standard: 32)
+        #[arg(long)]
+        ram_rainbow_fps: Option<u32>,
         /// Ziel-Bildrate für MSI GPU in Hz (1..=30, Standard: 7)
         #[arg(long)]
         gpu_fps: Option<u32>,
@@ -195,6 +198,7 @@ fn main() {
             device,
             mode,
             fps,
+            ram_rainbow_fps,
             gpu_fps,
             gpu_mode,
             gpu_speed,
@@ -211,6 +215,7 @@ fn main() {
             device.or(cfg.device),
             mode.unwrap_or(cfg.mode),
             fps.unwrap_or(cfg.fps).clamp(1, 60),
+            ram_rainbow_fps.unwrap_or(cfg.ram_rainbow_fps).clamp(15, 60),
             gpu_fps.unwrap_or(cfg.gpu_fps).clamp(1, 30),
             gpu_mode.unwrap_or(cfg.gpu_mode),
             gpu_speed.unwrap_or(cfg.gpu_speed),
@@ -243,6 +248,7 @@ fn main() {
             cfg.device,
             cfg.mode,
             cfg.fps.clamp(1, 60),
+            cfg.ram_rainbow_fps.clamp(15, 60),
             cfg.gpu_fps.clamp(1, 30),
             cfg.gpu_mode,
             cfg.gpu_speed,
@@ -585,6 +591,7 @@ fn cmd_sync(
     device_filter: Option<String>,
     mode: MappingMode,
     fps: u32,
+    ram_rainbow_fps: u32,
     gpu_fps: u32,
     gpu_mode: GpuSyncMode,
     gpu_speed: GpuSpeedSetting,
@@ -612,6 +619,7 @@ fn cmd_sync(
         mode,
         brightness,
         fps,
+        ram_rainbow_fps,
         gpu_fps,
         gpu_mode,
         gpu_speed,

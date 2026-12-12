@@ -10,6 +10,9 @@ mode = "gradient"
 # Bildrate für RAM in Hz (1..=60; 15-20 Hz ist optimal für SMBus)
 fps = 15
 
+# Ziel-Bildrate für die synchrone RAM-Regenbogen-Laufleiste (32 = effizient, 40 = ausgewogen, 50 = maximal)
+ram_rainbow_fps = 32
+
 # Ziel-Bildrate für MSI GPU Live-Sync in Hz (1..=30; Standard: 7)
 gpu_fps = 7
 

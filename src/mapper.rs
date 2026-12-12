@@ -63,22 +63,32 @@ fn rgb_hue_deg(r: u8, g: u8, b: u8) -> f32 {
     }
 }
 
+/// Appends a full-spectrum rainbow marquee bar across `led_count` LEDs into `out`.
+pub fn render_rainbow_bar_into(
+    led_count: usize,
+    base_hue_deg: f32,
+    brightness_pct: u8,
+    out: &mut Vec<(u8, u8, u8)>,
+) {
+    if led_count == 0 {
+        return;
+    }
+    let step = 360.0 / led_count as f32;
+    for i in 0..led_count {
+        let hue = (base_hue_deg - i as f32 * step).rem_euclid(360.0);
+        out.push(scale_brightness(hsv_to_rgb(hue, 1.0, 1.0), brightness_pct));
+    }
+}
+
 /// Renders a full-spectrum rainbow marquee bar across `led_count` LEDs at `base_hue_deg`.
 pub fn render_rainbow_bar(
     led_count: usize,
     base_hue_deg: f32,
     brightness_pct: u8,
 ) -> Vec<(u8, u8, u8)> {
-    if led_count == 0 {
-        return Vec::new();
-    }
-    let step = 360.0 / led_count as f32;
-    (0..led_count)
-        .map(|i| {
-            let hue = (base_hue_deg - i as f32 * step).rem_euclid(360.0);
-            scale_brightness(hsv_to_rgb(hue, 1.0, 1.0), brightness_pct)
-        })
-        .collect()
+    let mut out = Vec::with_capacity(led_count);
+    render_rainbow_bar_into(led_count, base_hue_deg, brightness_pct, &mut out);
+    out
 }
 
 #[inline]

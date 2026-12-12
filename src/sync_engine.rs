@@ -1,8 +1,8 @@
 use crate::aac_hal::ComSession;
 use crate::config::{BridgeConfig, GpuSpeedSetting, GpuSyncMode};
-use crate::icue_sdk::{CorsairError, CorsairSessionState, IcueClient, IcueDevice};
+use crate::icue_sdk::{CorsairError, CorsairLedColor, CorsairSessionState, IcueClient, IcueDevice};
 use crate::logging;
-use crate::mapper::{map_colors, render_rainbow_bar, should_send, MappingMode};
+use crate::mapper::{map_colors, render_rainbow_bar_into, should_send, MappingMode};
 use crate::msi_gpu::{
     quantize_hw_brightness, GpuEffectSpeed, GpuHardwareEffect, MsiGpuDevice, NvApiSession,
 };
@@ -15,7 +15,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const GPU_DEADBAND_THRESHOLD: u8 = 1;
-const RAM_RAINBOW_SW_FPS: u32 = 50;
 const RAM_RAINBOW_DEG_PER_SEC: f32 = 120.0;
 
 #[link(name = "winmm")]
@@ -24,22 +23,38 @@ extern "system" {
     fn timeEndPeriod(u_period: u32) -> u32;
 }
 
-struct HighResTimerGuard(bool);
+struct HighResTimerGuard {
+    period_ms: u32,
+}
 
 impl HighResTimerGuard {
-    fn acquire() -> Self {
-        let ok = unsafe { timeBeginPeriod(1) } == 0;
-        Self(ok)
+    fn acquire(period_ms: u32) -> Option<Self> {
+        let p = period_ms.clamp(1, 15);
+        if unsafe { timeBeginPeriod(p) } == 0 {
+            Some(Self { period_ms: p })
+        } else {
+            None
+        }
     }
 }
 
 impl Drop for HighResTimerGuard {
     fn drop(&mut self) {
-        if self.0 {
-            unsafe {
-                timeEndPeriod(1);
-            }
+        unsafe {
+            timeEndPeriod(self.period_ms);
         }
+    }
+}
+
+/// Returns the Windows timer period override (if any) needed for the active RAM marquee rate.
+/// `32 FPS` aligns with two default 15.625 ms Windows ticks and requires no global timer boost.
+pub fn desired_timer_period_ms(ram_sw_rainbow_active: bool, target_fps: u32) -> Option<u32> {
+    if !ram_sw_rainbow_active || target_fps <= 32 {
+        None
+    } else if target_fps <= 42 {
+        Some(4)
+    } else {
+        Some(2)
     }
 }
 
@@ -106,7 +121,7 @@ pub fn rainbow_bar_phase_deg(elapsed_secs: f32) -> f32 {
     (elapsed_secs * RAM_RAINBOW_DEG_PER_SEC).rem_euclid(360.0)
 }
 
-/// Computes the worker loop rate: boosts to 50 FPS when quartz-clock synced `RainbowBar` is active.
+/// Computes the worker loop rate: uses `ram_rainbow_fps` when quartz-clock synced `RainbowBar` is active.
 pub fn effective_loop_fps(
     base_fps: u32,
     ram_sync_active: bool,
@@ -114,6 +129,7 @@ pub fn effective_loop_fps(
     brightness: u8,
     ram_sync_dimms: bool,
     icue_is_rainbow: bool,
+    ram_rainbow_fps: u32,
 ) -> u32 {
     let clamped = base_fps.clamp(1, 60);
     if ram_sync_active
@@ -122,7 +138,7 @@ pub fn effective_loop_fps(
         && ram_sync_dimms
         && icue_is_rainbow
     {
-        RAM_RAINBOW_SW_FPS.max(clamped)
+        ram_rainbow_fps.clamp(15, 60).max(clamped)
     } else {
         clamped
     }
@@ -858,6 +874,7 @@ fn read_settings(shared: &SharedSyncState) -> SyncRuntimeSettings {
             mode: MappingMode::Gradient,
             brightness: 100,
             fps: 15,
+            ram_rainbow_fps: 32,
             gpu_fps: 7,
             gpu_mode: GpuSyncMode::Auto,
             gpu_speed: GpuSpeedSetting::Auto,
@@ -939,8 +956,11 @@ pub fn run_sync_worker(
         if let Ok(mut s) = shared.settings.lock() {
             s.device_filter = Some(filter);
         }
+        shared.bump_settings_version();
     }
 
+    let mut cached_settings = read_settings(&shared);
+    let mut cached_settings_ver = shared.settings_version.load(Ordering::Acquire);
     let mut client = IcueClient::load(sdk_dll)?;
     let mut last_ram_frame: Option<Vec<(u8, u8, u8)>> = None;
     let mut last_gpu_color: Option<(u8, u8, u8)> = None;
@@ -948,11 +968,11 @@ pub fn run_sync_worker(
     let mut gpu_is_off = false;
     let mut rainbow_detector = RainbowDetector::new();
 
-    if initial_settings.off_when_disabled {
-        if !initial_settings.sync_ram {
+    if cached_settings.off_when_disabled {
+        if !cached_settings.sync_ram {
             apply_ram_off(&ram_devices, &ram_effects, &mut last_ram_frame, &mut ram_is_off);
         }
-        if !initial_settings.sync_gpu {
+        if !cached_settings.sync_gpu {
             apply_gpu_off(gpu_writer.as_ref(), &mut last_gpu_color, &mut gpu_is_off, false);
         }
     }
@@ -961,8 +981,12 @@ pub fn run_sync_worker(
         shared.set_status("Verbinde mit iCUE...");
         let (state, _) = client.connect(Duration::from_secs(3))?;
         if state != CorsairSessionState::Connected {
-            let cur = read_settings(&shared);
-            if cur.off_when_disabled {
+            let cur_ver = shared.settings_version.load(Ordering::Acquire);
+            if cur_ver != cached_settings_ver {
+                cached_settings = read_settings(&shared);
+                cached_settings_ver = cur_ver;
+            }
+            if cached_settings.off_when_disabled {
                 if !ram_is_off {
                     apply_ram_off(&ram_devices, &ram_effects, &mut last_ram_frame, &mut ram_is_off);
                 }
@@ -992,13 +1016,14 @@ pub fn run_sync_worker(
                 .collect(),
         );
 
-        let desired_filter = shared
-            .settings
-            .lock()
-            .ok()
-            .and_then(|s| s.device_filter.clone());
+        let cur_ver = shared.settings_version.load(Ordering::Acquire);
+        if cur_ver != cached_settings_ver {
+            cached_settings = read_settings(&shared);
+            cached_settings_ver = cur_ver;
+        }
+        let desired_filter = cached_settings.device_filter.as_deref();
 
-        let Some(src) = pick_source_device(&devices, desired_filter.as_deref()) else {
+        let Some(src) = pick_source_device(&devices, desired_filter) else {
             shared.set_status("Kein Corsair-RGB-Gerät in iCUE gefunden");
             thread::sleep(Duration::from_secs(2));
             continue;
@@ -1034,7 +1059,18 @@ pub fn run_sync_worker(
         let mut ram_sw_perf_logged = false;
         let mut high_res_timer: Option<HighResTimerGuard> = None;
         let mut last_icue_poll: Option<Instant> = None;
-        let mut cached_src_colors: Vec<(u8, u8, u8)> = Vec::new();
+        let mut icue_raw_colors: Vec<CorsairLedColor> = led_ids
+            .iter()
+            .map(|&id| CorsairLedColor {
+                id,
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            })
+            .collect();
+        let mut cached_src_colors: Vec<(u8, u8, u8)> = Vec::with_capacity(led_ids.len());
+        let mut mapped_buf: Vec<(u8, u8, u8)> = Vec::with_capacity(total_ram_leds);
         let mut last_device_list_refresh = Instant::now();
         let mut active_hw_effect: Option<(GpuHardwareEffect, GpuEffectSpeed, u8, bool)> = None;
 
@@ -1070,14 +1106,19 @@ pub fn run_sync_worker(
                 }
             }
 
-            let settings = read_settings(&shared);
+            let cur_ver = shared.settings_version.load(Ordering::Acquire);
+            if cur_ver != cached_settings_ver {
+                cached_settings = read_settings(&shared);
+                cached_settings_ver = cur_ver;
+            }
+            let settings = &cached_settings;
 
             if shared.take_save_gpu_off_requested() {
                 if let Some(writer) = &gpu_writer {
                     writer.save_off_to_flash();
                     last_gpu_color = None;
                     active_hw_effect = None;
-                    if settings.sync_gpu && !shared.paused.load(Ordering::Relaxed) {
+                    if settings.sync_gpu && !shared.is_effectively_paused() {
                         writer.request_reinit();
                     } else {
                         gpu_is_off = true;
@@ -1092,8 +1133,10 @@ pub fn run_sync_worker(
                 last_gpu_fps = settings.gpu_fps;
             }
 
-            // Periodically refresh available devices list (~every 5s)
-            if last_device_list_refresh.elapsed() >= Duration::from_secs(5) {
+            // Refresh available iCUE devices on Tray menu open or every 60s
+            if shared.take_device_list_refresh_requested()
+                || last_device_list_refresh.elapsed() >= Duration::from_secs(60)
+            {
                 last_device_list_refresh = Instant::now();
                 if let Ok(devs) = client.list_devices() {
                     shared.set_available_devices(
@@ -1106,7 +1149,7 @@ pub fn run_sync_worker(
             }
 
             let tick_start = Instant::now();
-            let paused = shared.paused.load(Ordering::Relaxed);
+            let paused = shared.is_effectively_paused();
             let ram_action = decide_target_action(
                 settings.sync_ram && !ram_devices.is_empty() && total_ram_leds > 0,
                 paused,
@@ -1121,17 +1164,6 @@ pub fn run_sync_worker(
             );
 
             let icue_is_rainbow = matches!(last_rainbow_state, RainbowState::Active { .. });
-            let want_high_res = ram_action == TargetAction::Sync
-                && settings.mode == MappingMode::RainbowBar
-                && settings.brightness > 0
-                && settings.ram_sync_dimms
-                && icue_is_rainbow;
-            if want_high_res && high_res_timer.is_none() {
-                high_res_timer = Some(HighResTimerGuard::acquire());
-            } else if !want_high_res && high_res_timer.is_some() {
-                high_res_timer = None;
-            }
-
             let icue_period = Duration::from_secs_f64(1.0 / settings.fps.clamp(1, 60) as f64);
             let loop_fps = effective_loop_fps(
                 settings.fps,
@@ -1140,7 +1172,20 @@ pub fn run_sync_worker(
                 settings.brightness,
                 settings.ram_sync_dimms,
                 icue_is_rainbow,
+                settings.ram_rainbow_fps,
             );
+            let want_high_res = ram_action == TargetAction::Sync
+                && settings.mode == MappingMode::RainbowBar
+                && settings.brightness > 0
+                && settings.ram_sync_dimms
+                && icue_is_rainbow;
+            let target_timer_ms = desired_timer_period_ms(want_high_res, loop_fps);
+            if high_res_timer.as_ref().map(|g| g.period_ms) != target_timer_ms {
+                high_res_timer = None;
+                if let Some(ms) = target_timer_ms {
+                    high_res_timer = HighResTimerGuard::acquire(ms);
+                }
+            }
             let frame_period = Duration::from_secs_f64(1.0 / loop_fps as f64);
 
             if ram_action == TargetAction::TurnOff {
@@ -1162,14 +1207,23 @@ pub fn run_sync_worker(
                 last_rainbow_state = RainbowState::Inactive;
             }
 
+            if ram_action == TargetAction::Idle && gpu_action == TargetAction::Idle {
+                high_res_timer = None;
+                thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+
             if ram_action == TargetAction::Sync || gpu_action == TargetAction::Sync {
                 let mut icue_polled_now = false;
                 if last_icue_poll
                     .map_or(true, |t| tick_start.saturating_duration_since(t) >= icue_period)
                 {
-                    match client.get_led_colors(&src, &led_ids) {
-                        Ok(cols) => {
-                            cached_src_colors = cols;
+                    match client.get_led_colors_into(
+                        &src,
+                        &mut icue_raw_colors,
+                        &mut cached_src_colors,
+                    ) {
+                        Ok(()) => {
                             last_icue_poll = Some(tick_start);
                             icue_polled_now = true;
                         }
@@ -1253,7 +1307,8 @@ pub fn run_sync_worker(
                                 && !src_black_debounced
                                 && icue_is_rainbow);
 
-                            let mapped = if use_sw_rainbow_bar {
+                            mapped_buf.clear();
+                            if use_sw_rainbow_bar {
                                 if ram_hw_rainbow_active {
                                     ram_hw_rainbow_active = false;
                                     last_ram_frame = None;
@@ -1264,7 +1319,10 @@ pub fn run_sync_worker(
                                     ram_sw_perf_frames = 0;
                                     ram_sw_perf_write_us = 0;
                                     ram_sw_perf_logged = false;
-                                    let target_fps = RAM_RAINBOW_SW_FPS.max(settings.fps.clamp(1, 60));
+                                    let target_fps = settings
+                                        .ram_rainbow_fps
+                                        .clamp(15, 60)
+                                        .max(settings.fps.clamp(1, 60));
                                     logging::log_info(&format!(
                                         "RAM Synchron-Regenbogen-Laufleiste aktiviert (Quarz-Takt, Ziel {} FPS, {} DIMM(s) exakt taktsynchron – kein Drift)",
                                         target_fps,
@@ -1276,21 +1334,21 @@ pub fn run_sync_worker(
                                     ram_sw_rainbow_epoch.elapsed().as_secs_f32(),
                                 );
                                 if settings.ram_sync_dimms {
-                                    let mut frame = Vec::with_capacity(total_ram_leds);
                                     for dev in &ram_devices {
-                                        frame.extend(render_rainbow_bar(
+                                        render_rainbow_bar_into(
                                             dev.led_count(),
                                             phase_deg,
                                             settings.brightness,
-                                        ));
+                                            &mut mapped_buf,
+                                        );
                                     }
-                                    frame
                                 } else {
-                                    render_rainbow_bar(
+                                    render_rainbow_bar_into(
                                         total_ram_leds,
                                         phase_deg,
                                         settings.brightness,
-                                    )
+                                        &mut mapped_buf,
+                                    );
                                 }
                             } else {
                                 if ram_hw_rainbow_active || ram_sw_rainbow_logged {
@@ -1312,22 +1370,22 @@ pub fn run_sync_worker(
                                 } else {
                                     settings.mode
                                 };
-                                map_ram_frame(
+                                mapped_buf.extend(map_ram_frame(
                                     &cached_src_colors,
                                     &dimm_led_counts,
                                     live_mode,
                                     settings.brightness,
                                     settings.ram_sync_dimms,
-                                )
-                            };
+                                ));
+                            }
 
-                            if should_send(last_ram_frame.as_deref(), &mapped) {
+                            if should_send(last_ram_frame.as_deref(), &mapped_buf) {
                                 let write_start = Instant::now();
                                 let mut offset = 0usize;
                                 for (dev, &eff_id) in ram_devices.iter().zip(ram_effects.iter()) {
                                     let cnt = dev.led_count();
                                     if let Err(e) =
-                                        dev.set_colors(eff_id, &mapped[offset..offset + cnt])
+                                        dev.set_colors(eff_id, &mapped_buf[offset..offset + cnt])
                                     {
                                         logging::log_error(&format!(
                                             "RAM-Write-Fehler (DIMM {}): {e}",
@@ -1361,7 +1419,10 @@ pub fn run_sync_worker(
                                         }
                                     }
                                 }
-                                last_ram_frame = Some(mapped);
+                                match &mut last_ram_frame {
+                                    Some(prev) => prev.clone_from(&mapped_buf),
+                                    None => last_ram_frame = Some(mapped_buf.clone()),
+                                }
                             }
                             ram_is_off = false;
                         }
@@ -1463,7 +1524,13 @@ pub fn run_sync_worker(
 
             let elapsed = tick_start.elapsed();
             if elapsed < frame_period {
-                thread::sleep(frame_period - elapsed);
+                let mut sleep_dur = frame_period - elapsed;
+                if high_res_timer.is_none() && loop_fps == 32 {
+                    sleep_dur = sleep_dur.saturating_sub(Duration::from_millis(4));
+                }
+                if !sleep_dur.is_zero() {
+                    thread::sleep(sleep_dur);
+                }
             }
         }
     }
@@ -1483,6 +1550,7 @@ pub fn persist_settings(config_path: &Path, settings: &SyncRuntimeSettings) {
     cfg.mode = settings.mode;
     cfg.brightness = settings.brightness;
     cfg.fps = settings.fps;
+    cfg.ram_rainbow_fps = settings.ram_rainbow_fps;
     cfg.gpu_fps = settings.gpu_fps;
     cfg.gpu_mode = settings.gpu_mode;
     cfg.gpu_speed = settings.gpu_speed;
@@ -1818,21 +1886,29 @@ mod tests {
             false
         ));
         assert_eq!(
-            effective_loop_fps(15, true, MappingMode::RainbowBar, 100, true, true),
+            effective_loop_fps(15, true, MappingMode::RainbowBar, 100, true, true, 32),
+            32
+        );
+        assert_eq!(
+            effective_loop_fps(15, true, MappingMode::RainbowBar, 100, true, true, 50),
             50
         );
         assert_eq!(
-            effective_loop_fps(15, true, MappingMode::RainbowBar, 100, true, false),
+            effective_loop_fps(15, true, MappingMode::RainbowBar, 100, true, false, 32),
             15
         );
         assert_eq!(
-            effective_loop_fps(15, true, MappingMode::RainbowBar, 100, false, true),
+            effective_loop_fps(15, true, MappingMode::RainbowBar, 100, false, true, 32),
             15
         );
         assert_eq!(
-            effective_loop_fps(15, true, MappingMode::Gradient, 100, true, true),
+            effective_loop_fps(15, true, MappingMode::Gradient, 100, true, true, 32),
             15
         );
+        assert_eq!(desired_timer_period_ms(false, 50), None);
+        assert_eq!(desired_timer_period_ms(true, 32), None);
+        assert_eq!(desired_timer_period_ms(true, 40), Some(4));
+        assert_eq!(desired_timer_period_ms(true, 50), Some(2));
         assert!((rainbow_bar_phase_deg(0.0) - 0.0).abs() < 1e-3);
         assert!((rainbow_bar_phase_deg(1.5) - 180.0).abs() < 1e-3);
         assert!((rainbow_bar_phase_deg(3.0) - 0.0).abs() < 1e-3);

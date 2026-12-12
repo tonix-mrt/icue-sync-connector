@@ -329,23 +329,30 @@ impl AacLedDevice {
 
     /// Sends RGB colors for each LED on this device using `IAacLedDevice::SetEffect`.
     pub fn set_colors(&self, effect_id: u32, rgb: &[(u8, u8, u8)]) -> Result<(), String> {
-        let packed: Vec<u32> = rgb
-            .iter()
-            .map(|&(r, g, b)| pack_colorref(r, g, b))
-            .collect();
+        let mut stack_buf = [0u32; 16];
+        let heap_buf: Vec<u32>;
+        let packed_ptr = if rgb.len() <= stack_buf.len() {
+            for (dst, &(r, g, b)) in stack_buf.iter_mut().zip(rgb.iter()) {
+                *dst = pack_colorref(r, g, b);
+            }
+            stack_buf.as_ptr()
+        } else {
+            heap_buf = rgb.iter().map(|&(r, g, b)| pack_colorref(r, g, b)).collect();
+            heap_buf.as_ptr()
+        };
         let hr = unsafe {
             ((*self.ptr.as_ptr()).vtbl.as_ref().unwrap().set_effect)(
                 self.ptr.as_ptr(),
                 effect_id,
-                packed.as_ptr(),
-                packed.len() as u32,
+                packed_ptr,
+                rgb.len() as u32,
             )
         };
         if hr < 0 {
             return Err(format!(
                 "IAacLedDevice::SetEffect(effect_id=0x{:X}, count={}) failed: HRESULT 0x{:08X}",
                 effect_id,
-                packed.len(),
+                rgb.len(),
                 hr as u32
             ));
         }

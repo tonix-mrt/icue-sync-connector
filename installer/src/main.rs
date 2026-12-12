@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 const APP_NAME: &str = "iCue Sync Connector";
-const APP_VERSION: &str = "1.2.7";
+const APP_VERSION: &str = "1.2.8";
 const PUBLISHER: &str = "Antonio Martorana";
 
 const TRAY_EXE_NAME: &str = "icue-sync-connector-tray.exe";
@@ -31,6 +31,7 @@ const PAYLOAD_SDK_DLL: &[u8] = include_bytes!("../../sdk/iCUESDK.x64_2019.dll");
 const DEFAULT_CONFIG_TOML: &str = "\
 mode = \"gradient\"
 fps = 15
+ram_rainbow_fps = 32
 gpu_fps = 7
 gpu_mode = \"auto\"
 gpu_speed = \"auto\"
